@@ -164,12 +164,19 @@ test("cli: relative paths follow the script's root, not the caller's cwd", () =>
   assert.equal(existsSync(join(root, "public/og.jpg")), false);
 });
 
-test("every hand-over the og skill prints is one this script accepts", () => {
+test("every hand-over the og skill prints is one this script accepts", (t) => {
   // The card and banner recipes live in the skill's references/, not SKILL.md.
+  // The og skill is injected by the App Builder sandbox (.grok/ is gitignored),
+  // so a clean clone has no docs to pin; skip there instead of failing.
   const skillDir = join(TEMPLATE_ROOT, ".grok/skills/og");
+  const refDir = join(skillDir, "references");
+  if (!existsSync(refDir)) {
+    t.skip("og skill docs are injected by the App Builder sandbox");
+    return;
+  }
   const docs = [
     join(skillDir, "SKILL.md"),
-    ...readdirSync(join(skillDir, "references")).map((f) => join(skillDir, "references", f)),
+    ...readdirSync(refDir).map((f) => join(refDir, f)),
   ];
   const invocations = docs.flatMap(
     (path) => readFileSync(path, "utf8").match(/node scripts\/write-atomic\.mjs[^\n`]*/g) ?? [],

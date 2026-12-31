@@ -25,11 +25,15 @@ export default async function gevApiMiddleware(
   const body =
     method === "GET" || method === "HEAD" ? undefined : (event.req.body ?? undefined);
 
-  const request = new Request(event.url, {
-    method,
-    headers,
-    body,
-  } as RequestInit);
+  // Node's fetch (undici) requires `duplex: "half"` whenever a Request is
+  // built with a streaming body; without it every POST /api/* throws
+  // "RequestInit: duplex option is required when sending a body".
+  const init: RequestInit & { duplex?: "half" } = { method, headers };
+  if (body !== undefined) {
+    init.body = body;
+    init.duplex = "half";
+  }
+  const request = new Request(event.url, init);
 
   try {
     const response = await dispatchGevProxy(request);

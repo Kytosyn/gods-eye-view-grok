@@ -59,25 +59,56 @@ export async function dispatchGevProxy(request) {
     const res = new http.ServerResponse(req);
     const chunks = [];
     let resolved = false;
+    /**
+     * Headers passed to `res.writeHead(status, headers)`. On a socket-less
+     * ServerResponse Node keeps those out of `res.getHeaders()` (returns {}),
+     * so without this every handler that responds via writeHead (OpenSky,
+     * CelesTrak, launches, geocode, Overpass, terrain, …) lost its
+     * Content-Type / Cache-Control / X-* headers on the deployed function.
+     * @type {Array<[string, unknown]>}
+     */
+    const writeHeadHeaders = [];
+    let writeHeadStatus = null;
+
+    const applyHeader = (headers, key, value) => {
+      if (value === undefined) return;
+      if (Array.isArray(value)) {
+        for (const item of value) headers.append(key, String(item));
+      } else {
+        headers.set(key, String(value));
+      }
+    };
 
     const finish = () => {
       if (resolved) return;
       resolved = true;
       const headers = new Headers();
-      for (const [key, value] of Object.entries(res.getHeaders())) {
-        if (value === undefined) continue;
-        if (Array.isArray(value)) {
-          for (const item of value) headers.append(key, String(item));
-        } else {
-          headers.set(key, String(value));
-        }
-      }
+      for (const [key, value] of Object.entries(res.getHeaders())) applyHeader(headers, key, value);
+      for (const [key, value] of writeHeadHeaders) applyHeader(headers, key, value);
+      const status = writeHeadStatus ?? res.statusCode ?? 200;
       const body = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-      resolve(new Response(body, { status: res.statusCode || 200, headers }));
+      // 204/205/304 responses must not carry a body (Response throws otherwise).
+      const nullBody = status === 204 || status === 205 || status === 304;
+      resolve(new Response(nullBody ? null : body, { status, headers }));
     };
 
     const originalWrite = res.write.bind(res);
     const originalEnd = res.end.bind(res);
+    const originalWriteHead = res.writeHead.bind(res);
+
+    res.writeHead = function writeHead(statusCode, statusMessage, maybeHeaders) {
+      writeHeadStatus = statusCode;
+      let headArgs = maybeHeaders;
+      if (typeof statusMessage === "object" && statusMessage !== null) headArgs = statusMessage;
+      if (Array.isArray(headArgs)) {
+        for (let i = 0; i + 1 < headArgs.length; i += 2) {
+          writeHeadHeaders.push([String(headArgs[i]), headArgs[i + 1]]);
+        }
+      } else if (headArgs && typeof headArgs === "object") {
+        for (const [key, value] of Object.entries(headArgs)) writeHeadHeaders.push([key, value]);
+      }
+      return originalWriteHead.apply(this, arguments);
+    };
 
     res.write = (chunk, encoding, cb) => {
       if (chunk) chunks.push(chunk);
