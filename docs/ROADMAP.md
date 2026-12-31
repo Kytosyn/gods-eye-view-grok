@@ -42,6 +42,7 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 | Active fires | NASA FIRMS VIIRS | **yes (`FIRMS_MAP_KEY`)** — keyless reports "KEY REQUIRED" |
 | Live vessels / tankers | Fintraffic Digitraffic open AIS (Baltic Sea, keyless) + AISStream WebSocket (global, keyed) | no / yes (`AISSTREAM_API_KEY`) |
 | Open search / reverse geocoding | Nominatim (primary) → Photon → Overpass, served by `/api/geocode` | no |
+| Encyclopedic search (what/who + where) | Wikidata (CC0 1.0, entities + P625 coordinates) + Wikipedia (CC BY-SA 4.0, opensearch + REST summary), served by `/api/wiki` | no |
 | Bike share | GBFS feeds | no |
 | CCTV / traffic cameras | public camera feeds + Google Street View fallback | no / yes (Google) |
 | Radio | Radio Browser | no |
@@ -248,8 +249,10 @@ Shipped on branch `bot/t_431f55a7`:
 - **`scripts/api-smoke.mjs`** (`npm run test:api [-- --url <base>] [--out <dir>]`)
   — 14 checks: app document + Cesium static assets, OpenSky, adsb.lol,
   CelesTrak (`stations`), launches, Overpass, keyless geocode, keyless
-  Digitraffic vessels + track, FIRMS honest keyless state, TomTom status,
-  terrain heights, debug-log POST. Writes `artifacts/api-smoke/report.json`.
+  encyclopedic search (`/api/wiki?q=Rotterdam`, added in CoS review cycle 2),
+  keyless Digitraffic vessels + track, FIRMS honest keyless state, TomTom
+  status, terrain heights, debug-log POST. Writes
+  `artifacts/api-smoke/report.json`. (15 checks with the `/api/wiki` check.)
 - **`vercel.json`** — `framework: null`, `installCommand: npm ci`,
   `buildCommand: npm run build` (Nitro writes `.vercel/output`; function
   runtime `nodejs24.x`; `.vercel/output/static/cesium` 23 MB present).
@@ -368,6 +371,76 @@ Acceptance checks:
 - Kytosyn design-system pass where product UI overlaps (design system v1.2
   decision: `--kyt-btn--secondary` uses `--kyt-border-control`); the GEV skin
   itself stays its own visual language.
+
+## CoS review-cycle improvements (1 Jan 2027)
+
+### Cycle 1 — chrome strip, geocode HTTP contract tests, deploy-artifact gate
+
+Shipped as PR #3/#4/#5 (all merged): Grok App Builder chrome removed from build
+and repo (`t_75efc41f`), the keyless `/api/geocode` proxy extracted into
+`gev/src/data/geocodeProxy.js` + `proxyHttp.js` with 14 HTTP contract tests
+(`t_06aeccd8`), and `scripts/check-deploy-artifact.mjs` wired into CI after
+`npm run build` (`t_c2096f2c`).
+
+### Cycle 2 — keyless public web-info search (`/api/wiki`), card `t_0ce51873`
+
+Mandate gap closed: open search was place-name geocoding only. There is now a
+keyless endpoint that resolves a free-text query to public-encyclopedic
+information — what/who it is, and where it is.
+
+- **Encyclopedic search endpoint** — `gev/src/data/wikiSearch.js` (pure request
+  builders + normalizers) and `gev/src/data/wikiProxy.js` (`createWikiProxy()`),
+  registered in `gev/vite.config.js::gevProxyPlugins()` so Vite dev/preview and
+  the production Nitro `/api` bridge (`gev/connect-adapter.mjs`) serve it:
+  `GET /api/wiki?q=<text>[&limit=1..10]` → `{query, provider, attribution,
+  fetchedAt, results: [{id, title, description, url, lat, lon, source}]}`.
+  Sources: Wikidata `wbsearchentities` (language en, type=item) →
+  `wbgetentities` (props=claims) → coordinate from P625; Wikipedia
+  `action=opensearch` + REST summary as the secondary source when Wikidata
+  yields nothing. Rows without a finite in-range lat/lon are still returned as
+  info hits (lat/lon null). Contract: missing/blank/control-only `q` → 400 JSON
+  `{error, results: []}`; non-GET (POST/PUT) → 405 JSON; `limit` clamped to
+  1..10 (default 5); `q` truncated to 160 chars; 10-minute in-memory cache
+  keyed on lowercased query+limit (`X-Wiki-Cache: HIT|MISS|INFLIGHT`); upstream
+  timeout 8 s with byte-capped responses (512 KiB search / 2 MiB claims /
+  256 KiB summary); per-client + global rate limit via `makeRateLimiter`
+  (60/min, globalMax 240) → 429 + `Retry-After: 10`; every upstream failing →
+  503 JSON `{results: []}`; outbound `User-Agent` is the Kytosyn repo identity
+  `GEOCODE_USER_AGENT` (`GodsEyeView/0.1 (+https://github.com/Kytosyn/gods-eye-view-grok)`).
+- **Client fallback** — `gev/src/locations.js::searchAndFlyTo` calls
+  `/api/wiki?q=&limit=5` only when the keyless place geocode returns no hit and
+  no Google key is configured. `pickWikiFlyTarget(results)` (pure, in
+  `wikiSearch.js`) picks the first result with a finite in-range coordinate and
+  labels it `<entity title> — <description>`; the camera flies there with the
+  existing landmark framing (`flyToLandmark`, 250 m default range, pitch -25,
+  heading 30, buildingHeight 30) and skips the Overpass building lookup.
+- **Attribution** — `wikidata` (CC0 1.0) and `wikipedia` (CC BY-SA 4.0) entries
+  added to `gev/src/data/dataCredits.js`.
+- **Smoke check** — `api_wiki_keyless_search` in `scripts/api-smoke.mjs`
+  (`/api/wiki?q=Rotterdam` → 200, ≥1 row, a row with finite lat/lon within
+  0.3° of 51.9, 4.48). `test:api` is now 15 checks.
+- **Tests** — `gev/src/data/wikiSearch.test.mjs` (19 tests) and
+  `gev/src/data/wikiProxy.test.mjs` (16 HTTP contract tests over a real
+  `node:http` server with a stubbed upstream).
+
+Verified (1 Jan 2027, this checkout; dev `:8083` + built Nitro function `:8094`,
+`VERCEL=1`):
+
+| Check | Result |
+|---|---|
+| `npm test` | **pass — 330 tests, 324 pass, 0 fail, 6 skipped** (189 scripts, 86 gev [was 51], 55 ts; baseline before this card 295 / 289 / 6) |
+| `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
+| `npm run build` | pass; `.vercel/output` re-emitted |
+| `GET /api/wiki?q=Rotterdam&limit=3` (dev) | 200, provider `wikidata`, Q34370 Rotterdam 51.92, 4.48 + Q2680952 51.95, 4.4167 + Q105619817 info hit (`lat`/`lon` null); repeat request `X-Wiki-Cache: HIT` |
+| `GET /api/wiki?q=Rotterdam` (built function via Nitro bridge) | 200 JSON with `content-type`, `cache-control: public, max-age=300`, `x-wiki-cache`; `?q=` → 400; POST → 405 |
+| `?q=` → 400 `{error}`; `POST` → 405; sentence + emoji query → 200 `results: []`; 400-char `q` → 200 truncated to 160 | pass |
+| `npm run test:api -- --url http://127.0.0.1:8083` (dev) | 14/15 — `api_wiki_keyless_search` PASS (`provider wikidata, rows 5, located Rotterdam @ 51.92,4.48`); only `cesium_static_assets` 404 (dev does not copy `public/cesium`) |
+| `npm run test:api -- --url http://127.0.0.1:8094` (built function) | **15/15 pass** |
+
+Note: Wikidata answers almost every English query, so the Wikipedia secondary
+source is rarely reached live on the running server; its path is covered by the
+unit tests. Wikipedia opensearch descriptions are often empty, so the REST
+summary supplies them for the top 3 rows.
 
 ## Current gaps (as of 2027-01-01)
 
