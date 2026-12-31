@@ -147,9 +147,57 @@ Acceptance checks:
   artefacts. Decide with Eddy what stays on a public Kytosyn site.
 - No secrets in the tree; key setup endpoint stays dev-only and loopback-only.
 
-### Stage 2 — Tests
+### Stage 2 — Tests, shipped in this stage (1 Jan 2027)
 
-Acceptance checks:
+What shipped:
+
+- **Unit tests for the Stage 1 data adapters** — `gev/src/data/keylessGeocode.test.mjs`
+  (Nominatim/Photon/Overpass search normalizers, Google type mapping, viewport
+  bounds, reverse geocoding) and `gev/src/data/digitrafficAis.test.mjs`
+  (heading/COG normalisation, metadata indexing, row shape, tanker 80–89
+  classification, coverage/source honesty, `vesselLabels.normalizeVesselType`).
+- **Globe unit tests wired into `npm test`** — `gev/src/bootCache.test.mjs` and
+  `gev/src/bootDebugBar.test.mjs` (previously not run by any script) now run
+  via `node --test 'gev/src/**/*.test.mjs'`.
+- **Repo-runnable headless-browser smoke check** — `scripts/globe-smoke.mjs`
+  (`npm run test:browser [-- --url <base>] [--out <dir>]`). No `/workspace`
+  dependency: Chromium is discovered from `GEV_CHROMIUM_EXECUTABLE` /
+  Playwright cache; screenshots + `report.json` land in `artifacts/globe-smoke`.
+  13 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
+  mobile overflow, keyless search "Tokyo" (`/api/geocode` 200), aircraft layer
+  count, satellites layer count, vessel layer UI + `/api/ais-live` payload
+  (keyless Digitraffic), no page errors, no app console errors, no failed API
+  requests. Platform-chrome `extensions.js` failures are classified separately.
+- **Template test hygiene** — the inherited injector tests now isolate the
+  workspace identity (an empty cwd) instead of inheriting this app's
+  `src/lib/og/site.json` + `public/og.jpg`; the two og-skill-doc tests skip
+  when the sandbox-injected `.grok/skills/og` is absent; `.grok/app-env.json`
+  (`VITE_AUTH_ENABLED=false`) is committed (with a `.gitignore` exception) so a
+  clean clone resolves sign-in OFF the same way in dev and build.
+- **Lint green** — fixed the empty catch block in `src/lib/app-data/client.server.ts`
+  and removed a stale eslint-disable directive in `src/lib/auth/use-current-user.ts`.
+- **CI** — `.github/workflows/ci.yml`: Node 22, `npm ci` → typecheck → lint →
+  test → build on `main` pushes and PRs.
+
+Verified (1 Jan 2027, this checkout):
+
+| Check | Result |
+|---|---|
+| `npm test` | **pass — 280 tests, 278 pass, 0 fail, 2 skipped** (195 scripts incl. 2 sandbox-only skips, 30 gev, 55 ts) |
+| `npm run typecheck` | pass |
+| `npm run lint` | pass (0 errors, 0 warnings) |
+| `npm run build` | pass; `.vercel/output` re-emitted |
+| `npm run check:auth` (dev :8080) | agree — sign-in off |
+| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 app console errors (3 platform-chrome `extensions.js` blocked-resource warnings only) |
+| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)` |
+
+Still open after Stage 2:
+- `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
+  single-query approval guard in this unattended session; commits are local.
+- CI workflow has not run on GitHub yet (it runs on the first push).
+- Deploy to Vercel (Stage 3).
+
+### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.
 - `gev/src/bootCache.test.mjs` and `gev/src/bootDebugBar.test.mjs` are wired
   into `npm test` (today they are not run by any script).
