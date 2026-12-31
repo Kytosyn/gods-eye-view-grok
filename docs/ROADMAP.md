@@ -252,6 +252,36 @@ Shipped on branch `bot/t_431f55a7`:
   runtime `nodejs24.x`; `.vercel/output/static/cesium` 23 MB present).
 - **`startup.sh`** — repo-relative (`cd "$(dirname "$0")"`), no `/workspace`.
 
+Deploy-artifact gate, added on `bot/t_c2096f2c` (stacked on `bot/t_431f55a7`,
+PR #2):
+
+- **`scripts/check-deploy-artifact.mjs`** — `npm run check:deploy [-- --out <dir>]`
+  (default report dir `artifacts/deploy-artifact`; `VERCEL_OUTPUT_DIR` points it
+  at another build output). 14 deterministic assertions on `.vercel/output`,
+  with no external network call and no dev server:
+  - `config.json` parses; routes carry `{handle:"filesystem"}` and the
+    `/(.*)` → `/__server` dest route after it;
+  - `static/cesium/Cesium.js`, a non-empty `static/cesium/Workers/`, and
+    ≥ 20 MiB under `static/cesium` (~21.6 MiB);
+  - `functions/__server.func/index.mjs` is a non-trivial entrypoint with a
+    default export;
+  - the built function, booted with `srvx --prod --port 0` and `VERCEL=1`
+    (static served from `static/`), answers `GET /` → 200 `text/html` with
+    `<title>God's Eye View</title>` + `#gev-mount` and serves the
+    `#community-btn` GitHub link from the client chunk the document references
+    (the GEV shell is client-rendered, so the anchor lives in `/assets/*.js`);
+    `GET /api/geocode` (no `q`) → 400 JSON; `POST /api/geocode` → 405 JSON;
+    `GET /api/firms` keyless → 200 JSON `keyRequired: true`;
+  - after those requests nothing was written to the checkout (`.gev-cache/`,
+    `gev/.gev-logs/`) or the deployment tree, and the `VERCEL=1` cache root
+    resolves outside the checkout.
+  Prints a compact PASS/FAIL list (`[check:deploy] PASS <name> — detail`), exits
+  non-zero listing every failed assertion, writes `<out>/report.json`.
+- **CI** — `.github/workflows/ci.yml` runs `npm run check:deploy` immediately
+  after `npm run build` on `main` pushes and PRs, so a regression in
+  `gev/vite.config.js`, `vercel.json` or the Nitro config fails CI instead of
+  production.
+
 Verified (1 Jan 2027, this checkout; built function served by `srvx` with
 `VERCEL=1` — the same `.vercel/output` Vercel runs):
 
@@ -260,6 +290,7 @@ Verified (1 Jan 2027, this checkout; built function served by `srvx` with
 | `npm test` | **pass — 287 tests, 285 pass, 0 fail, 2 skipped** (195 scripts, 37 gev, 55 ts) |
 | `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
 | `npm run build` | pass; `.vercel/output` 65 MB (static + `__server.func` with 410 KB bundled connect-adapter) |
+| `npm run check:deploy` (built `.vercel/output`, `VERCEL=1`) | **14/14 pass** — config routes ok, Cesium.js 6.0 MB + 110 Workers + 21.6 MiB bundle, entrypoint 33 KB, `GET /` 200 `text/html` `<title>God's Eye View</title>`, community link in `/assets/routes-*.js`, `/api/geocode` 400 / POST 405, `/api/firms` 200 `keyRequired:true`, no `.gev-cache`/`gev/.gev-logs`/output-tree writes; **negative proof**: empty `VERCEL_OUTPUT_DIR` → exit 1, 13 named failures |
 | `npm run test:api -- --url http://127.0.0.1:8080` (dev) | **14/14 pass** |
 | `npm run test:api` vs built function (`:8090`, `VERCEL=1`) | **14/14 pass** — OpenSky 9.7K states, adsb.lol 70, CelesTrak stations 11 TLEs, launches 28, Overpass 1 element, geocode "Tokyo, Japan", AIS 758 Digitraffic rows live, FIRMS `no_key` keyless state, TomTom `hasKey:false`, terrain 200, debug-log 204; **no writes to repo `.gev-cache`** (cache landed in `os.tmpdir()/gev-cache`) |
 | `npm run test:browser` vs built function (`:8090`, `VERCEL=1`) | **13/13 pass** — desktop + mobile globe render, satellite basemap, keyless search Tokyo, aircraft/satellites/vessels layers, all six CelesTrak groups 200, no overflow, 0 page errors, 0 app console errors, no failed API requests |
@@ -302,6 +333,10 @@ Acceptance checks:
   from `node_modules` during build; confirm on Vercel).
 - `startup.sh` (hardcoded `/workspace`) either fixed to be repo-relative or
   removed once Vercel is the deployment of record.
+- `npm run check:deploy` passes on the built `.vercel/output` (CI step after
+  `npm run build`) — config routes, Cesium bundle ≥ 20 MiB, SSR entrypoint, and
+  the `GET /` + `/api/geocode` + `/api/firms` contract on the booted function
+  with no runtime writes to the checkout or deployment tree.
 
 ### Stage 4 — Docs
 
