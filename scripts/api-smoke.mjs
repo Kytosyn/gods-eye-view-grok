@@ -1,0 +1,283 @@
+#!/usr/bin/env node
+/**
+ * Repo-runnable API + static-asset smoke check for God's Eye View (Stage 3 —
+ * Deploy). Verifies a running server — dev :8080, built preview :8081, or a
+ * deployed Vercel URL — serves every public-data layer honestly:
+ *
+ *   1. the app document and the Cesium static bundle (copied at build),
+ *   2. OpenSky aircraft, adsb.lol military, CelesTrak satellites (TLE text),
+ *      Launch Library 2 launches and the Overpass proxy → HTTP 200,
+ *   3. keyless search (`/api/geocode?q=Tokyo`) → 200 with a Tokyo result,
+ *   4. keyless vessels (`/api/ais-live`) → 200 Digitraffic rows (Baltic Sea),
+ *      `/api/ais-live/track` answers an honest empty sample list,
+ *   5. keyed feeds stay honest without keys: `/api/firms` 200 `keyRequired`,
+ *      `/api/tomtom/status` `hasKey:false`,
+ *   6. terrain heights respond 200, and the realtime debug-log endpoint
+ *      accepts a POST (204) without needing a writable production filesystem.
+ *
+ * Usage:
+ *   node scripts/api-smoke.mjs [--url http://127.0.0.1:8080] [--out artifacts/api-smoke]
+ * Exit code 0 = all checks pass, 1 = at least one failed. Writes report.json.
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_URL = "http://127.0.0.1:8080";
+
+function parseArgs(argv) {
+  const args = { url: DEFAULT_URL, out: join(REPO_ROOT, "artifacts/api-smoke"), error: null };
+  for (let i = 0; i < argv.length; i++) {
+    const key = argv[i];
+    if (key === "--url" || key === "--out") {
+      const value = argv[i + 1];
+      if (!value) {
+        args.error = `${key} needs a value`;
+        return args;
+      }
+      args[key.slice(2)] = value;
+      i++;
+    } else {
+      args.error = `unknown argument: ${key}`;
+      return args;
+    }
+  }
+  return args;
+}
+
+async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs = 60000 } = {}) {
+  const started = Date.now();
+  const res = await fetch(new URL(path, baseUrl), {
+    method,
+    headers,
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await res.text();
+  const contentType = res.headers.get("content-type") || "";
+  let json = null;
+  if (contentType.includes("json") && text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // leave json null — the check reports the parse failure
+    }
+  }
+  return { status: res.status, contentType, text, json, ms: Date.now() - started };
+}
+
+/** Each check returns { ok, detail, measured? }. */
+function buildChecks(baseUrl) {
+  const overpassQuery = "data=" + encodeURIComponent(
+    "[out:json][timeout:10];node(around:100,52.5200,13.4050)[\"amenity\"=\"cafe\"];out 1;",
+  );
+
+  return [
+    {
+      name: "app_document",
+      async run() {
+        const r = await request(baseUrl, "/", { timeoutMs: 30000 });
+        const ok = r.status === 200 && r.contentType.includes("text/html") && /gev-mount|gods-eye-view|Cesium/i.test(r.text);
+        return { ok, detail: `status ${r.status} ${r.contentType.split(";")[0]} ${r.text.length}B` };
+      },
+    },
+    {
+      name: "cesium_static_assets",
+      async run() {
+        const main = await request(baseUrl, "/cesium/Cesium.js", { timeoutMs: 30000 });
+        const worker = await request(baseUrl, "/cesium/Workers/createVerticesFromHeightmap.js", { timeoutMs: 30000 });
+        const ok = main.status === 200 && main.text.length > 1_000_000 && worker.status === 200 && worker.text.length > 0;
+        return {
+          ok,
+          detail: `Cesium.js ${main.status} ${main.text.length}B, Workers ${worker.status} ${worker.text.length}B`,
+        };
+      },
+    },
+    {
+      name: "api_opensky_aircraft",
+      async run() {
+        const r = await request(baseUrl, "/api/opensky");
+        const states = Array.isArray(r.json?.states) ? r.json.states.length : null;
+        return { ok: r.status === 200 && states !== null, detail: `status ${r.status}, states ${states}`, measured: { states } };
+      },
+    },
+    {
+      name: "api_adsblol_military",
+      async run() {
+        const r = await request(baseUrl, "/api/adsblol/mil");
+        const ac = Array.isArray(r.json?.ac) ? r.json.ac.length : null;
+        return { ok: r.status === 200 && ac !== null, detail: `status ${r.status}, aircraft ${ac}`, measured: { aircraft: ac } };
+      },
+    },
+    {
+      name: "api_celestrak_satellites",
+      async run() {
+        // The globe loads the per-constellation groups (stations, gps-ops,
+        // galileo, …) — check the `stations` group, not CelesTrak's bulk
+        // `active` feed, which the UI never requests and CelesTrak throttles.
+        const r = await request(baseUrl, "/api/celestrak/stations");
+        const hasTle = /^1 /m.test(r.text);
+        const lines = (r.text.match(/^1 /gm) || []).length;
+        return { ok: r.status === 200 && hasTle, detail: `status ${r.status}, TLE lines ${lines}`, measured: { tleLines: lines } };
+      },
+    },
+    {
+      name: "api_launches",
+      async run() {
+        const r = await request(baseUrl, "/api/launches");
+        const count = Array.isArray(r.json?.results) ? r.json.results.length : null;
+        return { ok: r.status === 200 && count > 0, detail: `status ${r.status}, launches ${count}`, measured: { launches: count } };
+      },
+    },
+    {
+      name: "api_overpass",
+      async run() {
+        // Overpass mirrors are upstream-flaky from some hosts (406/504/timeout);
+        // retry once before reporting failure so one cold mirror does not fail
+        // the gate.
+        let last = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          last = await request(baseUrl, "/api/overpass", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: overpassQuery,
+            timeoutMs: 90000,
+          });
+          if (last.status === 200) break;
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+        const elements = Array.isArray(last.json?.elements) ? last.json.elements.length : null;
+        return {
+          ok: last.status === 200 && elements !== null,
+          detail: `status ${last.status} ${last.contentType.split(";")[0]} ${last.text.length}B, elements ${elements}`,
+          measured: { status: last.status, elements },
+        };
+      },
+    },
+    {
+      name: "api_geocode_keyless_search",
+      async run() {
+        const r = await request(baseUrl, "/api/geocode?q=Tokyo", { timeoutMs: 45000 });
+        const first = r.json?.results?.[0];
+        const ok = r.status === 200 && !!first && /tokyo/i.test(`${first.label} ${first.primaryName}`);
+        return {
+          ok,
+          detail: `status ${r.status}, provider ${r.json?.provider}, first ${JSON.stringify(first?.label ?? null)}`,
+          measured: { provider: r.json?.provider ?? null, label: first?.label ?? null },
+        };
+      },
+    },
+    {
+      name: "api_ais_live_keyless_vessels",
+      async run() {
+        const r = await request(baseUrl, "/api/ais-live?maxRows=50", { timeoutMs: 60000 });
+        const rows = Array.isArray(r.json?.rows) ? r.json.rows.length : null;
+        const keyless = r.json?.source === "Digitraffic" || /Digitraffic/.test(String(r.json?.sourceLabel ?? ""));
+        const status = r.json?.status ?? null;
+        // Keyless deployment serves the public Digitraffic feed; an install
+        // with AISSTREAM_API_KEY serves AISStream and must report a status too.
+        const ok = r.status === 200 && rows !== null && (keyless ? /live|stale|down/.test(String(status)) : true);
+        return {
+          ok,
+          detail: `status ${r.status}, rows ${rows}, source ${r.json?.source ?? null}, feed ${status}`,
+          measured: { rows, source: r.json?.source ?? null, sourceLabel: r.json?.sourceLabel ?? null, status },
+        };
+      },
+    },
+    {
+      name: "api_ais_track",
+      async run() {
+        const r = await request(baseUrl, "/api/ais-live/track?mmsi=230000000", { timeoutMs: 30000 });
+        const samples = Array.isArray(r.json?.samples) ? r.json.samples.length : null;
+        return { ok: r.status === 200 && samples !== null, detail: `status ${r.status}, samples ${samples}` };
+      },
+    },
+    {
+      name: "api_firms_honest_keyless",
+      async run() {
+        const r = await request(baseUrl, "/api/firms", { timeoutMs: 45000 });
+        const honestKeyless = r.json?.keyRequired === true && r.json?.error === "no_key";
+        const keyed = Array.isArray(r.json?.fires) && Array.isArray(r.json?.sources) && r.json?.keyRequired !== true;
+        return {
+          ok: r.status === 200 && (honestKeyless || keyed),
+          detail: `status ${r.status}, ${honestKeyless ? "keyless KEY REQUIRED state" : `keyed, fires ${r.json?.fires?.length}`}`,
+        };
+      },
+    },
+    {
+      name: "api_tomtom_status_honest",
+      async run() {
+        const r = await request(baseUrl, "/api/tomtom/status", { timeoutMs: 30000 });
+        const hasKey = r.json?.hasKey;
+        return { ok: r.status === 200 && typeof hasKey === "boolean", detail: `status ${r.status}, hasKey ${hasKey}` };
+      },
+    },
+    {
+      name: "api_terrain_heights",
+      async run() {
+        const r = await request(baseUrl, "/api/terrain/heights?points=13.405,52.52", { timeoutMs: 45000 });
+        const first = r.json?.results?.[0];
+        const ok = r.status === 200 && !!first && Number.isFinite(first.ellipsoid);
+        return { ok, detail: `status ${r.status}, ellipsoid ${first?.ellipsoid ?? null}` };
+      },
+    },
+    {
+      name: "api_realtime_debug_log_writable",
+      async run() {
+        const r = await request(baseUrl, "/api/realtime/debug-log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ note: "api-smoke probe" }),
+          timeoutMs: 15000,
+        });
+        return { ok: r.status === 204 || r.status === 200, detail: `status ${r.status}` };
+      },
+    },
+  ];
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.error) {
+    console.error(`[api-smoke] ${args.error}`);
+    process.exit(1);
+  }
+  let baseUrl = args.url;
+  if (!/^https?:\/\//.test(baseUrl)) baseUrl = `http://${baseUrl}`;
+  baseUrl = baseUrl.replace(/\/?$/, "/");
+
+  const checks = buildChecks(baseUrl);
+  const results = [];
+  for (const check of checks) {
+    try {
+      const outcome = await check.run();
+      results.push({ name: check.name, ...outcome });
+      console.log(`[api-smoke] ${outcome.ok ? "PASS" : "FAIL"} ${check.name} — ${outcome.detail}`);
+    } catch (err) {
+      const detail = String(err?.message || err).slice(0, 300);
+      results.push({ name: check.name, ok: false, detail });
+      console.log(`[api-smoke] FAIL ${check.name} — ${detail}`);
+    }
+  }
+
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.length - passed;
+  const report = {
+    baseUrl,
+    checkedAt: new Date().toISOString(),
+    passed,
+    failed,
+    total: results.length,
+    results,
+  };
+  mkdirSync(args.out, { recursive: true });
+  const reportPath = join(args.out, "report.json");
+  writeFileSync(reportPath, JSON.stringify(report, null, 2));
+  console.log(`[api-smoke] ${passed}/${results.length} passed${failed ? `, ${failed} failed` : ""} — report ${reportPath}`);
+  process.exitCode = failed ? 1 : 0;
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || import.meta.url === `file://${resolve(process.argv[1] ?? "")}`) {
+  await main();
+}

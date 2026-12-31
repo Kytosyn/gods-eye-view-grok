@@ -207,6 +207,86 @@ Still open after Stage 2:
   `/workspace`.
 - CI (GitHub Actions): install → typecheck → test → build on `main` and PRs.
 
+### Stage 3 — Deploy, prepared in this stage (1 Jan 2027)
+
+**Status: code-ready, not live.** No Vercel project exists for
+`Kytosyn/gods-eye-view-grok` in team `kytosyns-projects`
+(`https://gods-eye-view-grok.vercel.app` → 404; no Vercel commit status on the
+pushed branch) and this host has no Vercel credentials (`VERCEL_TOKEN` unset, no
+`~/.local/share/com.vercel.cli/auth.json`, `vercel` not on `PATH`). Everything
+a Vercel import needs is committed and verified against the real Nitro build
+output; creating the project is Eddy's one dashboard action.
+
+Shipped on branch `bot/t_431f55a7`:
+
+- **Serverless-safe cache root** — `gev/src/data/cacheRoot.js` (+ tests):
+  `gevCacheDir()` resolves the disk-cache root for every writer (Overpass,
+  CelesTrak, FIRMS, TomTom, terrain heights, Launch Library 2, adsbdb, military
+  installations). On Vercel/Lambda (`VERCEL` / `AWS_LAMBDA_FUNCTION_NAME`) it is
+  `os.tmpdir()/gev-cache`; `GEV_CACHE_DIR` overrides both; local dev keeps the
+  repo-local `.gev-cache/`. No runtime filesystem write targets the deployment
+  tree in production.
+- **Realtime debug log** — `POST /api/realtime/debug-log` returns 204 without
+  touching disk on serverless (unauthenticated write, read-only deployment);
+  dev still writes `gev/.gev-logs/realtime-conversations.jsonl`.
+- **Production bridge fixes (only visible on the built function)** — running
+  the Nitro output (`srvx` + `VERCEL=1`) exposed two defects that dev/preview
+  (`vite preview` middleware) never hit:
+  - `server/middleware/gev-api.ts` now sets `duplex: "half"` on streaming POST
+    bodies — without it every `POST /api/*` (Overpass, debug log) returned 500
+    `RequestInit: duplex option is required when sending a body`.
+  - `gev/connect-adapter.mjs` captures headers passed to
+    `res.writeHead(status, headers)` (Node keeps them out of `res.getHeaders()`
+    on a socket-less `ServerResponse`); deployed handlers that use `writeHead`
+    (OpenSky, CelesTrak, launches, geocode, Overpass, terrain) had been losing
+    `Content-Type` / `Cache-Control` / `X-*` headers. 204/205/304 responses now
+    send no body.
+  - Regression tests: `gev/src/deploy-adapter.test.mjs` (3 tests).
+- **`scripts/api-smoke.mjs`** (`npm run test:api [-- --url <base>] [--out <dir>]`)
+  — 14 checks: app document + Cesium static assets, OpenSky, adsb.lol,
+  CelesTrak (`stations`), launches, Overpass, keyless geocode, keyless
+  Digitraffic vessels + track, FIRMS honest keyless state, TomTom status,
+  terrain heights, debug-log POST. Writes `artifacts/api-smoke/report.json`.
+- **`vercel.json`** — `framework: null`, `installCommand: npm ci`,
+  `buildCommand: npm run build` (Nitro writes `.vercel/output`; function
+  runtime `nodejs24.x`; `.vercel/output/static/cesium` 23 MB present).
+- **`startup.sh`** — repo-relative (`cd "$(dirname "$0")"`), no `/workspace`.
+
+Verified (1 Jan 2027, this checkout; built function served by `srvx` with
+`VERCEL=1` — the same `.vercel/output` Vercel runs):
+
+| Check | Result |
+|---|---|
+| `npm test` | **pass — 287 tests, 285 pass, 0 fail, 2 skipped** (195 scripts, 37 gev, 55 ts) |
+| `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
+| `npm run build` | pass; `.vercel/output` 65 MB (static + `__server.func` with 410 KB bundled connect-adapter) |
+| `npm run test:api -- --url http://127.0.0.1:8080` (dev) | **14/14 pass** |
+| `npm run test:api` vs built function (`:8090`, `VERCEL=1`) | **14/14 pass** — OpenSky 9.7K states, adsb.lol 70, CelesTrak stations 11 TLEs, launches 28, Overpass 1 element, geocode "Tokyo, Japan", AIS 758 Digitraffic rows live, FIRMS `no_key` keyless state, TomTom `hasKey:false`, terrain 200, debug-log 204; **no writes to repo `.gev-cache`** (cache landed in `os.tmpdir()/gev-cache`) |
+| `npm run test:browser` vs built function (`:8090`, `VERCEL=1`) | **13/13 pass** — desktop + mobile globe render, satellite basemap, keyless search Tokyo, aircraft/satellites/vessels layers, all six CelesTrak groups 200, no overflow, 0 page errors, 0 app console errors, no failed API requests |
+| POST `/api/overpass` on built function | 200 JSON via kumi mirror (headers + body preserved after the adapter fix) |
+
+Deploy unblock (Eddy): Vercel → team `kytosyns-projects` → Add New → Project →
+import `Kytosyn/gods-eye-view-grok` (no paid add-ons, no env vars required,
+`vercel.json` supplies install/build). Then re-run
+`npm run test:api -- --url https://gods-eye-view-grok.vercel.app` and
+`npm run test:browser -- --url https://gods-eye-view-grok.vercel.app`.
+
+Residual deploy notes:
+- **CelesTrak / Overpass from cold serverless instances.** CelesTrak per-IP
+  throttles GP downloads for 2 h ("GP data has not updated since your last
+  successful download" → 403); the UI's six constellation groups were all 200,
+  but the bulk `active` group returned 403 on a cold cache from this host.
+  `overpass-api.de`/`lz4` answer 406 to this host and kumi can exceed the
+  proxy's 22 s timeout when cold (a warm retry succeeds). Consider CDN
+  `s-maxage` caching or a bundled TLE fallback in Stage 5 Polish.
+- `gev/vite.config.js` loads CCTV sources from
+  `gev/config/cctv_sources.austin.json` by path; the file is not traced into
+  the function bundle, so the deployed function falls back to `[]` (graceful)
+  unless `CCTV_SOURCES_JSON` is set.
+- Platform-chrome decision (Grok branding injector, `/__grok/`, `AGENTS.md`,
+  `PreviewHostBridge`) and the optional AISStream key for global AIS coverage
+  remain open with Eddy.
+
 ### Stage 3 — Deploy
 
 Acceptance checks:
@@ -271,11 +351,15 @@ Acceptance checks:
 5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
    `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
    console error.
-6. **No Vercel project yet**; Vercel CLI is not on `PATH` in this session
-   (`$HOME/.local/share/com.vercel.cli` exists but team/login unverified).
-7. **Runtime-write assumptions.** Overpass disk cache writes under
-   `.gev-cache/` in the repo root — not possible on Vercel; also `startup.sh`
-   and `scripts/browser-smoke.mjs` hardcode `/workspace`.
+6. **No Vercel project yet** — Stage 3 made the repo deploy-ready (`vercel.json`,
+   serverless cache root, adapter fixes, `test:api`); creating the project in
+   team `kytosyns-projects` is one dashboard import for Eddy (no Vercel
+   credentials on this host).
+7. ~~**Runtime-write assumptions.**~~ **Fixed in Stage 3** — disk caches
+   redirect to `os.tmpdir()/gev-cache` on Vercel/Lambda (`GEV_CACHE_DIR`
+   overrides), the realtime debug log no-ops on serverless, and `startup.sh` is
+   repo-relative. `scripts/browser-smoke.mjs` (the inherited sandbox helper)
+   still assumes `/workspace`; `scripts/globe-smoke.mjs` is the repo-runnable one.
 8. **Sandbox-harness artefacts committed**: `AGENTS.md` (Grok App Builder
    contract), `scripts/grok-pwa-plugin.mjs` (injects `grok.com` extensions
    script and the "Created with Grok" pill), `public/__grok/` install chrome,
