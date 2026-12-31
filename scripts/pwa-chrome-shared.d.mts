@@ -10,7 +10,6 @@ export declare function escapeHtml(value: unknown): string;
 export declare function publicAppHost(hostHeader: string | null | undefined): string;
 export declare function resolvePublicHost(hostHeader: string | null | undefined): string;
 export declare function isDocumentPath(pathname: string | null | undefined): boolean;
-export declare function acceptsHtml(accept: string | null | undefined): boolean;
 export declare function renderWebManifest(): string;
 export declare function pwaHeadTags(appName?: string): Array<[string, string]>;
 export declare function readXCreator(): string;

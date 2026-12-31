@@ -1,5 +1,6 @@
 {
-  "name": "app-builder-workspace",
+  "name": "gods-eye-view",
+  "description": "God's Eye View — open-source-intelligence globe in the browser: live aircraft, ships, satellites and public cameras on a 3D globe, built from public data sources only.",
   "private": true,
   "sideEffects": false,
   "type": "module",

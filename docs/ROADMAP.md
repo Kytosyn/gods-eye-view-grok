@@ -117,8 +117,11 @@ Verified (1 Jan 2027, this checkout):
 | Console errors | One only, environment-caused: `https://grok.com/grok-app-builder/extensions.js` blocked (grok.com answers 403 to this host). The branding injector is the pending platform-chrome decision — not app code |
 
 Still open after Stage 1:
-- Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
-  `/__grok/` install chrome, `AGENTS.md`, `PreviewHostBridge`) — Eddy.
+- ~~Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
+  `/__grok/` install chrome, `AGENTS.md`, `PreviewHostBridge`) — Eddy.~~
+  **Resolved in CoS review cycle 1 (1 Jan 2027, card t_75efc41f):** the Grok App
+  Builder chrome is sandbox scaffolding, not product — removed from the build and
+  the repo, replaced by the product's own manifest and icons.
 - `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
   single-query approval guard in this unattended session; commits are local.
 - Deploy to Vercel (Stage 3).
@@ -141,10 +144,10 @@ Acceptance checks:
   layer is entirely dark keyless (503 `missing-key`).
 - Active fires (NASA FIRMS) either keyed by operator or visibly marked
   unavailable keyless — no silent failure.
-- Platform-chrome decision applied for a public Kytosyn deploy: the Grok
-  branding injector (`scripts/grok-pwa-plugin.mjs`), `/__grok/` install assets,
-  `PreviewHostBridge` and the App Builder `AGENTS.md` are sandbox-harness
-  artefacts. Decide with Eddy what stays on a public Kytosyn site.
+- Product chrome is the product's own: no sandbox branding injector, no
+  `/__grok/` install page, no App Builder `AGENTS.md`, no `PreviewHostBridge`
+  (CoS review cycle 1, card t_75efc41f); the manifest is served at
+  `/manifest.webmanifest` as "God's Eye View".
 - No secrets in the tree; key setup endpoint stays dev-only and loopback-only.
 
 ### Stage 2 — Tests, shipped in this stage (1 Jan 2027)
@@ -283,9 +286,9 @@ Residual deploy notes:
   `gev/config/cctv_sources.austin.json` by path; the file is not traced into
   the function bundle, so the deployed function falls back to `[]` (graceful)
   unless `CCTV_SOURCES_JSON` is set.
-- Platform-chrome decision (Grok branding injector, `/__grok/`, `AGENTS.md`,
-  `PreviewHostBridge`) and the optional AISStream key for global AIS coverage
-  remain open with Eddy.
+- ~~Platform-chrome decision (Grok branding injector, `/__grok/`, `AGENTS.md`,
+  `PreviewHostBridge`)~~ **Resolved in CoS review cycle 1** (card t_75efc41f).
+  The optional AISStream key for global AIS coverage remains open with Eddy.
 
 ### Stage 3 — Deploy
 
@@ -360,11 +363,11 @@ Acceptance checks:
    overrides), the realtime debug log no-ops on serverless, and `startup.sh` is
    repo-relative. `scripts/browser-smoke.mjs` (the inherited sandbox helper)
    still assumes `/workspace`; `scripts/globe-smoke.mjs` is the repo-runnable one.
-8. **Sandbox-harness artefacts committed**: `AGENTS.md` (Grok App Builder
-   contract), `scripts/grok-pwa-plugin.mjs` (injects `grok.com` extensions
-   script and the "Created with Grok" pill), `public/__grok/` install chrome,
-   `<PreviewHostBridge />`. Needs an explicit keep/remove decision before a
-   public Kytosyn deploy.
+8. ~~**Sandbox-harness artefacts committed**~~ **Fixed in CoS review cycle 1**
+   (card t_75efc41f): `AGENTS.md`, the Grok branding injector, `public/__grok/`
+   install chrome and `<PreviewHostBridge />` are removed; the head chrome is
+   `scripts/pwa-chrome-plugin.mjs` + `scripts/pwa-chrome-shared.mjs` +
+   `server/middleware/pwa-chrome.ts` serving `/manifest.webmanifest`.
 9. **Repo-runnable browser QA still missing.** Stage 1 browser checks ran from
    Playwright in this session against dev :8080 and the built preview :8081,
    but the script lives outside the repo and `scripts/browser-smoke.mjs` still
@@ -381,8 +384,10 @@ Acceptance checks:
 - Vessel tracking path: the keyless Fintraffic Digitraffic Baltic Sea feed is
   live (Stage 1). Global coverage still needs a free AISStream key (sign-up
   needs Eddy's OK) — or accept Baltic-only keyless coverage.
-- Public branding: on a public Kytosyn deployment, keep or remove the Grok App
-  Builder chrome (branding pill, `/__grok/` install page, sandbox `AGENTS.md`)?
+- ~~Public branding: on a public Kytosyn deployment, keep or remove the Grok App
+  Builder chrome (branding pill, `/__grok/` install page, sandbox `AGENTS.md`)?~~
+  **Resolved** (CoS review cycle 1, card t_75efc41f): removed — the product ships
+  its own manifest, icons and head chrome.
 - Optional operator keys: Google Maps (search/Place/Street View), Cesium ion
   (Bing photoreal), NASA FIRMS (fires), TomTom (traffic tiles) — which, if any,
   should the deployed site carry?

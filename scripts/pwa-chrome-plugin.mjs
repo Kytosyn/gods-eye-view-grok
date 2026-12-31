@@ -6,7 +6,6 @@
  */
 import {
   MANIFEST_PATH,
-  acceptsHtml,
   createHeadInjector,
   injectPwaHead,
   isDocumentPath,

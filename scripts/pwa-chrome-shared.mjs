@@ -29,6 +29,9 @@ const SHARE_META_KEYS = new Set([
   "twitter:title",
   "twitter:image",
   "twitter:description",
+  "x:game:image",
+  "x:game:image:width",
+  "x:game:image:height",
 ]);
 
 export function escapeHtml(value) {
@@ -90,11 +93,6 @@ export function isDocumentPath(pathname) {
     !path.startsWith("/node_modules") &&
     !/\.[a-z0-9]+$/i.test(path)
   );
-}
-
-export function acceptsHtml(accept) {
-  const value = String(accept ?? "");
-  return value === "" || value.includes("text/html") || value.includes("*/*");
 }
 
 /** The web-app manifest served at `MANIFEST_PATH`. */
