@@ -39,15 +39,16 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 | Earthquakes | USGS all-day feed | no |
 | Roads / traffic flow | Overpass (OSM, ODbL) + TomTom flow tiles | no / yes (`TOMTOM_API_KEY`) |
 | Rocket launches | Launch Library 2 | no (token optional) |
-| Active fires | NASA FIRMS VIIRS | **yes (`FIRMS_MAP_KEY`)** |
-| Live vessels / tankers | AISStream WebSocket | **yes (`AISSTREAM_API_KEY`)** |
+| Active fires | NASA FIRMS VIIRS | **yes (`FIRMS_MAP_KEY`)** — keyless reports "KEY REQUIRED" |
+| Live vessels / tankers | Fintraffic Digitraffic open AIS (Baltic Sea, keyless) + AISStream WebSocket (global, keyed) | no / yes (`AISSTREAM_API_KEY`) |
+| Open search / reverse geocoding | Nominatim (primary) → Photon → Overpass, served by `/api/geocode` | no |
 | Bike share | GBFS feeds | no |
 | CCTV / traffic cameras | public camera feeds + Google Street View fallback | no / yes (Google) |
 | Radio | Radio Browser | no |
 | Terrain heights | Re:Earth point lookup | no |
 | Regional brief | Nominatim + Open-Meteo + Google News RSS / GDELT | no |
 | Weather effects | Open-Meteo | no |
-| Location search / annotations | Google Geocoding + Places | **yes (`GOOGLE_MAPS_API_KEY`)** |
+| Location search (Google keyed) / annotations | Google Geocoding + Places | **yes (`GOOGLE_MAPS_API_KEY`)** — optional, `/api/geocode` covers keyless |
 | HUD summary / voice | OpenAI | optional (`OPENAI_API_KEY`) |
 
 Keys are optional everywhere the UI degrades honestly; the in-app "POWER UP"
@@ -65,6 +66,62 @@ panel (`/api/setup/*`) is dev-only and loopback-only. No secrets are committed.
 | Keyless proxies | `/api/opensky` 200, `/api/adsblol/mil` 200, `/api/launches` 200 |
 | Keyed proxies | `/api/ais-live` 503 `missing-key`, `/api/firms` 503 `no_key` |
 | Browser render check | **not run** (Playwright/browser tooling blocked in this unattended session; smoke script is `/workspace`-bound) |
+
+## Stage 1 — MVP delivery (1 Jan 2027)
+
+Shipped in this stage (keyless-first, public data only):
+
+- **Keyless public geocoder** — `gev/src/data/keylessGeocode.js` (pure
+  normalizers) + `geocodeProxy()` in `gev/vite.config.js`:
+  `GET /api/geocode?q=&lat=&lon=&limit=` (Nominatim → Photon → Overpass,
+  in-memory cache, 1 req/s Nominatim slot shared with the regional brief) and
+  `GET /api/geocode/reverse?lat=&lon=` (Nominatim → Photon). Wired into
+  `locations.js::searchAndFlyTo` (view-biased), `annotationResolver.js::
+  geocodePlace` and the voice geocode/reverse helpers in `gevActions.js` — all
+  fall back to `/api/geocode` only when no Google key is configured. Added
+  `geocode-osm` + updated `aisstream` attribution entries in `dataCredits.js`.
+- **Keyless vessel / tanker tracking** — `gev/src/data/digitrafficAis.js` +
+  `/api/ais-live` now serves Fintraffic Digitraffic open AIS (Baltic Sea,
+  CC BY 4.0, no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same
+  row shape as AISStream (names, IMO, destination, numeric ship type → TANKER
+  for 80-89, speed/COG/heading, fix time). Cached 20 s fresh / 10 min stale,
+  honest `stale`/`down` payloads; `/api/ais-live/track` answers empty keyless.
+  Layer `getStats().source` reports "Digitraffic Open AIS (Baltic Sea)" so the
+  layer panel reads truthfully.
+- **Active fires keyless** — `/api/firms` answers HTTP 200
+  `{error:'no_key', keyRequired:true, fires:[]}` instead of 503, so browsers
+  no longer log a failed resource load while the UI still shows
+  "UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED".
+- **Open community entry point** — `#community-btn` in the top action row
+  (`gev/shell.html` + `gev/style.css`) links to
+  https://github.com/Kytosyn/gods-eye-view-grok.
+- **Production console hygiene** — `initKeySetup()` no longer polls the
+  dev-only `/api/setup/status` in production builds (that 404 was a console
+  error on every production page load).
+
+Verified (1 Jan 2027, this checkout):
+
+| Check | Result |
+|---|---|
+| `npm run typecheck` | pass |
+| `npm run build` | pass; `.vercel/output` re-emitted |
+| `npm test` | unchanged baseline — 195 tests, 179 pass, 16 fail (sandbox-only `.grok` fixtures; Stage 2) |
+| `npm run lint` | 1 pre-existing error (`src/lib/app-data/client.server.ts` empty block) + 1 warning (Stage 2) |
+| `GET /api/geocode?q=Tokyo` | 200, provider nominatim, types `administrative_area_level_1` |
+| `GET /api/geocode?q=Sixth Street Austin&lat=30.27&lon=-97.74` | 200, returns Austin TX (view-biased) |
+| `GET /api/geocode/reverse?lat=30.2747&lon=-97.7403` | 200, "Austin, Travis County, Texas, United States" |
+| `GET /api/ais-live` (keyless) | 200, 757 vessels / 92 tankers, 44 MMSI-only names, status `live` |
+| `GET /api/firms` (keyless) | 200 `keyRequired:true` (was 503) |
+| Production preview (`:8081`, Nitro build) | `/api/geocode`, `/api/geocode/reverse`, `/api/ais-live`, `/api/firms` all 200 |
+| Browser render (Playwright, Chromium 1260, dev :8080 and preview :8081) | globe canvas renders with imagery (pixel stats: 87/96 desktop and 96/96 mobile cells carry detail), no page errors, desktop 1440×900 scrollWidth 1440, mobile 390×844 scrollWidth 390, 4-icon action row incl. Community link at 36×36. Search "Tokyo" → `📍 Tokyo Japan`; flights 10.2K, satellites 801, vessels "Digitraffic Open AIS (Baltic Sea) · just now · 756–758", FIRMS "KEY REQUIRED" |
+| Console errors | One only, environment-caused: `https://grok.com/grok-app-builder/extensions.js` blocked (grok.com answers 403 to this host). The branding injector is the pending platform-chrome decision — not app code |
+
+Still open after Stage 1:
+- Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
+  `/__grok/` install chrome, `AGENTS.md`, `PreviewHostBridge`) — Eddy.
+- `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
+  single-query approval guard in this unattended session; commits are local.
+- Deploy to Vercel (Stage 3).
 
 ## Stages
 
@@ -156,15 +213,16 @@ Acceptance checks:
    `.grok/skills/og/references`, and template/agent-doc checks
    (`scripts/*.test.mjs`). Tests also pin template-shipped behaviour this app
    has replaced.
-3. **Keyless search is broken.** `gev/src/locations.js::searchAndFlyTo` throws
-   `No Google Maps API key available for geocoding` → the UI shows "Search
-   failed". A public-data geocoder (Nominatim/Overpass) is missing — direct
-   conflict with "open search across public web information, public sources".
-4. **Vessel / tanker tracking is dark keyless.** `/api/ais-live` returns 503
-   `missing-key` without `AISSTREAM_API_KEY`; AISStream also needs a WebSocket
-   the Vercel function cannot hold open. The mandate's ship-tracking item is
-   not met on a keyless public deployment yet.
-5. **NASA FIRMS active fires dark keyless** (503 `no_key`).
+3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
+   (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
+   geocode and voice reverse-geocode fall back to it when no Google key is set.
+4. ~~**Vessel / tanker tracking is dark keyless.**~~ **Fixed in Stage 1** —
+   `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea) keyless
+   and keeps AISStream when `AISSTREAM_API_KEY` is set. Coverage is
+   Baltic-only keyless; global coverage still needs the AISStream key.
+5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
+   `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
+   console error.
 6. **No Vercel project yet**; Vercel CLI is not on `PATH` in this session
    (`$HOME/.local/share/com.vercel.cli` exists but team/login unverified).
 7. **Runtime-write assumptions.** Overpass disk cache writes under
@@ -175,9 +233,11 @@ Acceptance checks:
    script and the "Created with Grok" pill), `public/__grok/` install chrome,
    `<PreviewHostBridge />`. Needs an explicit keep/remove decision before a
    public Kytosyn deploy.
-9. **No repo-runnable browser QA** in this environment: the Playwright smoke
-   script requires output paths under `/workspace`; interactive browser tools
-   were blocked for this unattended run, so the render check is still to do.
+9. **Repo-runnable browser QA still missing.** Stage 1 browser checks ran from
+   Playwright in this session against dev :8080 and the built preview :8081,
+   but the script lives outside the repo and `scripts/browser-smoke.mjs` still
+   requires output paths under `/workspace` — Stage 2 adds one that runs from
+   the repo.
 10. **Two GEV unit tests not wired into `npm test`**
     (`gev/src/bootCache.test.mjs`, `gev/src/bootDebugBar.test.mjs`).
 11. **Very large single-file sources** (`gev/vite.config.js` 7.7k lines,
@@ -186,9 +246,9 @@ Acceptance checks:
 
 ## Open decisions for Eddy
 
-- Vessel tracking path: approve a free AISStream sign-up (API key held as a
-  Vercel env var, never committed), or accept a keyless public AIS alternative.
-  Currently no key exists, so tanker/ship tracking is dark on deploy.
+- Vessel tracking path: the keyless Fintraffic Digitraffic Baltic Sea feed is
+  live (Stage 1). Global coverage still needs a free AISStream key (sign-up
+  needs Eddy's OK) — or accept Baltic-only keyless coverage.
 - Public branding: on a public Kytosyn deployment, keep or remove the Grok App
   Builder chrome (branding pill, `/__grok/` install page, sandbox `AGENTS.md`)?
 - Optional operator keys: Google Maps (search/Place/Street View), Cesium ion
