@@ -53,18 +53,26 @@ import {
 } from './src/data/regionalBrief.js';
 import { normalizeAdsbLolPointResponse } from './src/data/adsbLolFallback.js';
 import {
-  GEOCODE_ATTRIBUTION,
-  GEOCODE_USER_AGENT,
-  NOMINATIM_SEARCH_URL,
-  NOMINATIM_REVERSE_URL,
-  PHOTON_SEARCH_URL,
-  PHOTON_REVERSE_URL,
-  normalizeNominatimSearch,
-  normalizePhotonSearch,
-  normalizeOverpassSearch,
-  normalizeNominatimReverse,
-  normalizePhotonReverse,
-} from './src/data/keylessGeocode.js';
+  OVERPASS_UPSTREAMS,
+  clampInt,
+  clientKey,
+  coalesceProxyRequest,
+  fetchRegionalJson,
+  makeRateLimiter,
+  readResponseJsonCapped,
+  readResponseTextCapped,
+  requiredFiniteQueryNumber,
+} from './src/data/proxyHttp.js';
+import { createGeocodeProxy } from './src/data/geocodeProxy.js';
+
+// Preserved re-exports: these helpers were exported from this module before
+// they moved to src/data/proxyHttp.js.
+export {
+  coalesceProxyRequest,
+  readResponseJsonCapped,
+  readResponseTextCapped,
+  requiredFiniteQueryNumber,
+};
 import {
   DIGITRAFFIC_LOCATIONS_URL,
   DIGITRAFFIC_VESSELS_URL,
@@ -217,17 +225,7 @@ const OPENSKY_SOURCE_STALE_MS = 120_000;
 // ---------------------------------------------------------------------------
 // Overpass API proxy constants and cache state
 // ---------------------------------------------------------------------------
-/** Ordered list of Overpass API mirrors; tried sequentially on failure/rate-limit. */
-const OVERPASS_UPSTREAMS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://lz4.overpass-api.de/api/interpreter',
-  // Community full-planet instance (privateforge nonprofit) — added 2026-07-30
-  // when all three mirrors above refused this IP (likely a dev-traffic rate
-  // ban; refused connections fail in ms, so healthy mirrors above still win).
-  // Verified: planet coverage (Texas query), CORS *, ~5-20 s cold latency.
-  'https://overpass.private.coffee/api/interpreter',
-];
+// OVERPASS_UPSTREAMS now lives in src/data/proxyHttp.js (shared with the geocode proxy).
 /**
  * TTL for FRESH cached Overpass responses (ms). Road geometry is static for
  * months — the original 45 s TTL forced a public-mirror round-trip on nearly
@@ -475,37 +473,7 @@ const ROUTE_MAX_RESPONSE_BYTES = 8 * 1024 * 1024; // 8 MB
 const ROUTE_MAX_LEG_KM = 600;
 const ROUTE_MAX_TOTAL_KM = 2500;
 
-/**
- * Minimal fixed-window per-key rate limiter for the dev proxies. Not a hard
- * security boundary (dev-only), just a backstop so a runaway client can't hammer
- * the public Overpass / OSRM mirrors or exhaust this process.
- */
-const RATE_LIMITER_MAX_KEYS = 2000;
-function makeRateLimiter({ windowMs, max, globalMax }) {
-  const hits = new Map(); // key -> number[] (timestamps within window)
-  let globalTimes = []; // all hits in window, for the global backstop
-  return function allow(key) {
-    const now = Date.now();
-    globalTimes = globalTimes.filter((t) => now - t < windowMs);
-    if (globalMax && globalTimes.length >= globalMax) return false; // global backstop
-    const recent = (hits.get(key) || []).filter((t) => now - t < windowMs);
-    if (recent.length >= max) { hits.set(key, recent); return false; }
-    recent.push(now);
-    hits.set(key, recent);
-    globalTimes.push(now);
-    // Hard key cap so a key-rotating caller can't grow the map without bound.
-    if (hits.size > RATE_LIMITER_MAX_KEYS) {
-      const oldest = hits.keys().next().value;
-      if (oldest !== undefined) hits.delete(oldest);
-    }
-    if (hits.size > 256) {
-      for (const [k, v] of hits) {
-        if (!v.length || now - v[v.length - 1] > windowMs) hits.delete(k);
-      }
-    }
-    return true;
-  };
-}
+// makeRateLimiter now lives in src/data/proxyHttp.js.
 const _overpassRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 90, globalMax: 300 });
 const _militaryInstallationsRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 90, globalMax: 300 });
 const _routeRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 60, globalMax: 200 });
@@ -565,15 +533,7 @@ function enforceOptInRateLimit(limiter, req, res) {
   return false;
 }
 
-/**
- * Client key for rate limiting. Uses the real socket peer address only — we do
- * NOT trust X-Forwarded-For (client-controlled; a rotating value would mint fresh
- * quota and grow the limiter map). This is a localhost dev proxy, so the socket
- * address is the real client.
- */
-function clientKey(req) {
-  return String(req.socket?.remoteAddress || 'local');
-}
+// clientKey now lives in src/data/proxyHttp.js.
 
 /** Server-side timeout ceiling (seconds) we allow inside an Overpass QL query. */
 const OVERPASS_MAX_QL_TIMEOUT = 30;
@@ -758,68 +718,7 @@ async function readRequestBodyCapped(req, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-/**
- * Read a fetch() Response body as text with a hard byte cap. Rejects early on an
- * oversized Content-Length, then streams with a running cap so a chunked or
- * length-omitted response cannot blow past the limit. Throws { code:'RESPONSE_TOO_LARGE' }.
- */
-export async function readResponseTextCapped(response, maxBytes) {
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    const err = new Error('Upstream response too large');
-    err.code = 'RESPONSE_TOO_LARGE';
-    throw err;
-  }
-  const reader = response.body?.getReader?.();
-  if (!reader) {
-    const text = await response.text();
-    if (Buffer.byteLength(text) > maxBytes) {
-      const err = new Error('Upstream response too large');
-      err.code = 'RESPONSE_TOO_LARGE';
-      throw err;
-    }
-    return text;
-  }
-  const decoder = new TextDecoder();
-  let out = '';
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      try { await reader.cancel(); } catch { /* no-op */ }
-      const err = new Error('Upstream response too large');
-      err.code = 'RESPONSE_TOO_LARGE';
-      throw err;
-    }
-    out += decoder.decode(value, { stream: true });
-  }
-  out += decoder.decode();
-  return out;
-}
-
-/** Parse a fetch() JSON response only after enforcing a hard byte cap. */
-export async function readResponseJsonCapped(response, maxBytes) {
-  return JSON.parse(await readResponseTextCapped(response, maxBytes));
-}
-
-/**
- * Return the existing promise for a cache key, or create one and remove it
- * only when that exact promise settles.
- */
-export function coalesceProxyRequest(inFlight, key, create) {
-  const existing = inFlight.get(key);
-  if (existing) return { promise: existing, shared: true };
-  let promise;
-  promise = Promise.resolve()
-    .then(create)
-    .finally(() => {
-      if (inFlight.get(key) === promise) inFlight.delete(key);
-    });
-  inFlight.set(key, promise);
-  return { promise, shared: false };
-}
+// readResponseTextCapped / readResponseJsonCapped / coalesceProxyRequest now live in src/data/proxyHttp.js.
 
 // ---------------------------------------------------------------------------
 // Radio Browser directory proxy
@@ -7269,12 +7168,7 @@ const _weatherEffectsRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 45, 
 let _nominatimQueue = Promise.resolve();
 let _nominatimLastRequestAt = 0;
 
-export function requiredFiniteQueryNumber(params, key) {
-  const value = params.get(key);
-  if (value === null || value.trim() === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
+// requiredFiniteQueryNumber now lives in src/data/proxyHttp.js.
 
 export function validRegionalPoint(params) {
   const latitude = requiredFiniteQueryNumber(params, 'latitude');
@@ -7300,21 +7194,7 @@ function trimWeatherEffectsCache() {
   }
 }
 
-async function fetchRegionalJson(url, {
-  headers = {},
-  timeoutMs = 9000,
-  maxBytes = REGIONAL_MAX_RESPONSE_BYTES,
-} = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { signal: controller.signal, headers });
-    if (!response.ok) throw new Error(`Upstream returned ${response.status}`);
-    return readResponseJsonCapped(response, maxBytes);
-  } finally {
-    clearTimeout(timeout);
-  }
-}
+// fetchRegionalJson now lives in src/data/proxyHttp.js.
 
 async function fetchRegionalText(url, {
   headers = {},
@@ -7648,11 +7528,7 @@ function parseCsvOrJsonEnv(key, fallback) {
   }
 }
 
-function clampInt(value, min, max, fallback) {
-  const number = Number.parseInt(value, 10);
-  if (!Number.isFinite(number)) return fallback;
-  return Math.max(min, Math.min(max, number));
-}
+// clampInt now lives in src/data/proxyHttp.js.
 
 function stringValue(value) {
   if (value === undefined || value === null) return '';
@@ -7939,33 +7815,10 @@ function keySetupEndpoint() {
 // ---------------------------------------------------------------------------
 // Keyless public geocoder proxy (Nominatim → Photon → Overpass)
 // ---------------------------------------------------------------------------
-const GEOCODE_CACHE_MS = 10 * 60_000;
-const GEOCODE_REVERSE_CACHE_MS = 24 * 60 * 60_000;
-const GEOCODE_STALE_MS = 6 * 60 * 60_000;
-const GEOCODE_MAX_CACHE = 800;
-const GEOCODE_MAX_RESULTS = 10;
-const GEOCODE_MAX_QUERY_LENGTH = 160;
-const GEOCODE_MAX_BYTES = 512 * 1024;
-const _geocodeCache = new Map();
-const _geocodeInFlight = new Map();
-const _geocodeRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 60, globalMax: 240 });
-
-function trimGeocodeCache() {
-  while (_geocodeCache.size > GEOCODE_MAX_CACHE) {
-    const oldest = _geocodeCache.keys().next().value;
-    if (oldest === undefined) break;
-    _geocodeCache.delete(oldest);
-  }
-}
-
-function geocodeHeaders() {
-  return {
-    'User-Agent': GEOCODE_USER_AGENT,
-    'Accept-Language': 'en',
-    Accept: 'application/json',
-  };
-}
-
+// The handler lives in src/data/geocodeProxy.js so its HTTP contract can be
+// tested over HTTP with a stub upstream (src/data/geocodeProxy.test.mjs).
+// withNominatimSlot stays here because it shares the 1 req/s Nominatim queue
+// with the regional-briefing reverse geocoder (fetchRegionalPlace above).
 /**
  * Serialize one Nominatim call through the shared 1 req/s slot (the same queue
  * the regional briefing reverse-geocoder uses) so all Nominatim traffic from
@@ -7980,308 +7833,6 @@ function withNominatimSlot(task) {
   });
   _nominatimQueue = run.catch(() => null);
   return run;
-}
-
-function geocodeBiasFromParams(params) {
-  let lat = requiredFiniteQueryNumber(params, 'lat');
-  if (lat === null) lat = requiredFiniteQueryNumber(params, 'latitude');
-  let lon = requiredFiniteQueryNumber(params, 'lon');
-  if (lon === null) lon = requiredFiniteQueryNumber(params, 'lng');
-  if (lon === null) lon = requiredFiniteQueryNumber(params, 'longitude');
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
-  return { lat, lon };
-}
-
-async function nominatimSearch(query, bias, limit) {
-  const params = new URLSearchParams({
-    q: query,
-    format: 'jsonv2',
-    addressdetails: '1',
-    limit: String(limit),
-    'accept-language': 'en',
-  });
-  if (bias) {
-    // A ±0.6° viewbox (≈65 km) nudges same-named places toward what the user
-    // is looking at without excluding the rest of the world (bounded=0).
-    const dLat = 0.6;
-    const dLon = Math.min(2, Math.max(0.6, 0.6 / Math.max(0.2, Math.cos((bias.lat * Math.PI) / 180))));
-    const west = (bias.lon - dLon).toFixed(4);
-    const east = (bias.lon + dLon).toFixed(4);
-    const north = Math.min(89.9, bias.lat + dLat).toFixed(4);
-    const south = Math.max(-89.9, bias.lat - dLat).toFixed(4);
-    params.set('viewbox', `${west},${north},${east},${south}`);
-    params.set('bounded', '0');
-  }
-  const payload = await withNominatimSlot(() => fetchRegionalJson(`${NOMINATIM_SEARCH_URL}?${params}`, {
-    headers: geocodeHeaders(),
-    timeoutMs: 8000,
-    maxBytes: GEOCODE_MAX_BYTES,
-  }));
-  return normalizeNominatimSearch(payload, { limit });
-}
-
-async function photonSearch(query, bias, limit) {
-  const params = new URLSearchParams({ q: query, limit: String(limit), lang: 'en' });
-  if (bias) {
-    params.set('lat', bias.lat.toFixed(4));
-    params.set('lon', bias.lon.toFixed(4));
-  }
-  const payload = await fetchRegionalJson(`${PHOTON_SEARCH_URL}?${params}`, {
-    headers: geocodeHeaders(),
-    timeoutMs: 8000,
-    maxBytes: GEOCODE_MAX_BYTES,
-  });
-  return normalizePhotonSearch(payload, { limit });
-}
-
-async function overpassNameSearch(query, bias, limit) {
-  if (!bias) return [];
-  const escaped = query.replace(/["\\]/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
-  if (!escaped) return [];
-  const ql = `[out:json][timeout:8];nwr["name"~"${escaped}",i](around:50000,${bias.lat.toFixed(5)},${bias.lon.toFixed(5)});out center ${Math.min(limit, 5)};`;
-  for (const endpoint of OVERPASS_UPSTREAMS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 9000);
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': GEOCODE_USER_AGENT,
-          Accept: 'application/json',
-        },
-        body: `data=${encodeURIComponent(ql)}`,
-        signal: controller.signal,
-      });
-      if (!response.ok) continue;
-      const payload = await readResponseJsonCapped(response, GEOCODE_MAX_BYTES);
-      const results = normalizeOverpassSearch(payload, { limit });
-      if (results.length) return results;
-    } catch {
-      /* try the next mirror */
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-  return [];
-}
-
-async function fetchForwardGeocode(query, bias) {
-  const limit = 5;
-  const failures = [];
-  try {
-    const results = await nominatimSearch(query, bias, limit);
-    if (results.length) return { provider: 'nominatim', results, detail: null };
-    failures.push('nominatim: no results');
-  } catch (error) {
-    failures.push(`nominatim: ${error?.message || 'failed'}`);
-  }
-  try {
-    const results = await photonSearch(query, bias, limit);
-    if (results.length) return { provider: 'photon', results, detail: null };
-    failures.push('photon: no results');
-  } catch (error) {
-    failures.push(`photon: ${error?.message || 'failed'}`);
-  }
-  if (bias) {
-    try {
-      const results = await overpassNameSearch(query, bias, limit);
-      if (results.length) return { provider: 'overpass', results, detail: null };
-    } catch {
-      /* fall through */
-    }
-  }
-  return { provider: null, results: [], detail: failures.join('; ') || null };
-}
-
-async function fetchReverseGeocode(lat, lon) {
-  try {
-    const params = new URLSearchParams({
-      format: 'jsonv2',
-      lat: lat.toFixed(5),
-      lon: lon.toFixed(5),
-      zoom: '14',
-      addressdetails: '1',
-      'accept-language': 'en',
-    });
-    const payload = await withNominatimSlot(() => fetchRegionalJson(`${NOMINATIM_REVERSE_URL}?${params}`, {
-      headers: geocodeHeaders(),
-      timeoutMs: 8000,
-      maxBytes: GEOCODE_MAX_BYTES,
-    }));
-    const place = normalizeNominatimReverse(payload);
-    if (place) return place;
-  } catch {
-    /* fall through to Photon */
-  }
-  try {
-    const params = new URLSearchParams({ lat: lat.toFixed(5), lon: lon.toFixed(5), limit: '1', lang: 'en' });
-    const payload = await fetchRegionalJson(`${PHOTON_REVERSE_URL}?${params}`, {
-      headers: geocodeHeaders(),
-      timeoutMs: 8000,
-      maxBytes: GEOCODE_MAX_BYTES,
-    });
-    return normalizePhotonReverse(payload, { lat, lon });
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Vite plugin: keyless public geocoder.
- *
- *   GET /api/geocode?q=<place>[&lat=&lon=&limit=]
- *     → { query, provider, attribution, fetchedAt, results: [{ lat, lon, label,
- *         primaryName, types, viewport, ... }] }
- *   GET /api/geocode/reverse?lat=&lon=
- *     → { lat, lon, label, name, address, provider, attribution, fetchedAt }
- *
- * Nominatim (1 req/s shared slot, in-memory cache) → Photon → Overpass (only
- * for a view-biased search). No key, no sign-up, no filesystem writes.
- */
-function geocodeProxy() {
-  function sendJson(res, statusCode, body, extraHeaders = {}) {
-    res.writeHead(statusCode, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      ...extraHeaders,
-    });
-    res.end(JSON.stringify(body));
-  }
-
-  async function handleForward(url, res) {
-    const rawQuery = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
-    const query = rawQuery
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, GEOCODE_MAX_QUERY_LENGTH);
-    if (!query) {
-      sendJson(res, 400, { error: 'q query param required', results: [] });
-      return;
-    }
-    const bias = geocodeBiasFromParams(url.searchParams);
-    const limit = clampInt(url.searchParams.get('limit'), 1, GEOCODE_MAX_RESULTS, 5);
-    const biasKey = bias ? `${bias.lat.toFixed(2)},${bias.lon.toFixed(2)}` : '';
-    const key = `f|${query.toLowerCase()}|${biasKey}`;
-    const now = Date.now();
-    const cached = _geocodeCache.get(key);
-    if (cached && now - cached.cachedAt <= GEOCODE_CACHE_MS) {
-      sendJson(res, 200, { ...cached.payload, results: cached.payload.results.slice(0, limit) }, {
-        'Cache-Control': 'public, max-age=300',
-        'X-Geocode-Cache': 'HIT',
-      });
-      return;
-    }
-    const request = coalesceProxyRequest(_geocodeInFlight, key, async () => {
-      const outcome = await fetchForwardGeocode(query, bias);
-      const payload = {
-        query,
-        provider: outcome.provider,
-        attribution: GEOCODE_ATTRIBUTION,
-        fetchedAt: Date.now(),
-        results: outcome.results,
-        ...(outcome.results.length ? {} : { detail: outcome.detail }),
-      };
-      if (outcome.results.length) {
-        _geocodeCache.set(key, { payload, cachedAt: Date.now() });
-        trimGeocodeCache();
-      }
-      return payload;
-    });
-    try {
-      const payload = await request.promise;
-      sendJson(res, 200, { ...payload, results: payload.results.slice(0, limit) }, {
-        'Cache-Control': 'public, max-age=300',
-        'X-Geocode-Cache': request.shared ? 'INFLIGHT' : 'MISS',
-      });
-    } catch (error) {
-      console.warn('[geocode] forward lookup failed:', error?.message || error);
-      if (cached && now - cached.cachedAt <= GEOCODE_STALE_MS) {
-        sendJson(res, 200, { ...cached.payload, stale: true, results: cached.payload.results.slice(0, limit) }, {
-          'X-Geocode-Cache': 'STALE',
-        });
-        return;
-      }
-      sendJson(res, 503, { error: 'Geocoder temporarily unavailable', results: [] });
-    }
-  }
-
-  async function handleReverse(url, res) {
-    const lat = requiredFiniteQueryNumber(url.searchParams, 'lat');
-    const lon = requiredFiniteQueryNumber(url.searchParams, 'lon');
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)
-      || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
-      sendJson(res, 400, { error: 'Valid lat and lon query params are required' });
-      return;
-    }
-    const key = `r|${lat.toFixed(4)},${lon.toFixed(4)}`;
-    const now = Date.now();
-    const cached = _geocodeCache.get(key);
-    if (cached && now - cached.cachedAt <= GEOCODE_REVERSE_CACHE_MS) {
-      sendJson(res, 200, cached.payload, { 'Cache-Control': 'public, max-age=3600', 'X-Geocode-Cache': 'HIT' });
-      return;
-    }
-    const request = coalesceProxyRequest(_geocodeInFlight, key, async () => {
-      const place = await fetchReverseGeocode(lat, lon);
-      const payload = place
-        ? { ...place, fetchedAt: Date.now() }
-        : {
-          lat, lon, label: null, name: null, address: null,
-          provider: null, attribution: GEOCODE_ATTRIBUTION, fetchedAt: Date.now(),
-        };
-      _geocodeCache.set(key, { payload, cachedAt: Date.now() });
-      trimGeocodeCache();
-      return payload;
-    });
-    try {
-      const payload = await request.promise;
-      sendJson(res, 200, payload, {
-        'Cache-Control': 'public, max-age=3600',
-        'X-Geocode-Cache': request.shared ? 'INFLIGHT' : 'MISS',
-      });
-    } catch (error) {
-      console.warn('[geocode] reverse lookup failed:', error?.message || error);
-      if (cached && now - cached.cachedAt <= GEOCODE_STALE_MS) {
-        sendJson(res, 200, { ...cached.payload, stale: true }, { 'X-Geocode-Cache': 'STALE' });
-        return;
-      }
-      sendJson(res, 503, { error: 'Geocoder temporarily unavailable' });
-    }
-  }
-
-  function install(middlewares) {
-    middlewares.use('/api/geocode', async (req, res) => {
-      if (req.method !== 'GET') {
-        sendJson(res, 405, { error: 'Method Not Allowed' });
-        return;
-      }
-      if (!_geocodeRateLimiter(clientKey(req))) {
-        sendJson(res, 429, { error: 'Rate limit exceeded', results: [] }, { 'Retry-After': '10' });
-        return;
-      }
-      const incoming = new URL(req.url || '', 'http://localhost');
-      // Sub-route handled before the forward search: the mount prefix-matches
-      // every subpath, so /api/geocode/reverse would otherwise be answered as
-      // a forward lookup with no `q`.
-      if (incoming.pathname === '/reverse' || incoming.pathname.startsWith('/reverse/')) {
-        await handleReverse(incoming, res);
-        return;
-      }
-      await handleForward(incoming, res);
-    });
-  }
-
-  return {
-    name: 'geocode-proxy',
-    configureServer(server) {
-      install(server.middlewares);
-    },
-    configurePreviewServer(server) {
-      install(server.middlewares);
-    },
-  };
 }
 
 /**
@@ -8299,7 +7850,7 @@ export function gevProxyPlugins() {
     terrainHeightsProxy(),
     adsbdbProxy(),
     overpassProxy(),
-    geocodeProxy(),
+    createGeocodeProxy({ withNominatimSlot }),
     militaryInstallationsProxy(),
     regionalBriefProxy(),
     weatherEffectsProxy(),
