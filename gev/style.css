@@ -1882,7 +1882,8 @@ body.ui-clean-view #scene-runtime.active {
   transform: translateX(-50%);
 }
 
-#top-center-actions button {
+#top-center-actions button,
+#top-center-actions a {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1896,12 +1897,15 @@ body.ui-clean-view #scene-runtime.active {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   cursor: pointer;
+  text-decoration: none;
   transition: all var(--transition-fast);
   outline: none;
 }
 
 #top-center-actions button:hover,
-#top-center-actions button:focus-visible {
+#top-center-actions button:focus-visible,
+#top-center-actions a:hover,
+#top-center-actions a:focus-visible {
   border-color: var(--glass-border-hover);
   background: rgba(255, 255, 255, 0.06);
   transform: scale(1.1);

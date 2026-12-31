@@ -52,6 +52,29 @@ import {
   normalizeRegionalWeather,
 } from './src/data/regionalBrief.js';
 import { normalizeAdsbLolPointResponse } from './src/data/adsbLolFallback.js';
+import {
+  GEOCODE_ATTRIBUTION,
+  GEOCODE_USER_AGENT,
+  NOMINATIM_SEARCH_URL,
+  NOMINATIM_REVERSE_URL,
+  PHOTON_SEARCH_URL,
+  PHOTON_REVERSE_URL,
+  normalizeNominatimSearch,
+  normalizePhotonSearch,
+  normalizeOverpassSearch,
+  normalizeNominatimReverse,
+  normalizePhotonReverse,
+} from './src/data/keylessGeocode.js';
+import {
+  DIGITRAFFIC_LOCATIONS_URL,
+  DIGITRAFFIC_VESSELS_URL,
+  DIGITRAFFIC_USER_AGENT,
+  DIGITRAFFIC_SOURCE_LABEL,
+  DIGITRAFFIC_ATTRIBUTION,
+  DIGITRAFFIC_COVERAGE,
+  normalizeDigitrafficAis,
+  indexDigitrafficMetadata,
+} from './src/data/digitrafficAis.js';
 import { createAisStreamAdapter, isRecognizedAisEnvelope } from './src/data/aisStreamAdapter.js';
 import { parseSilenceTimeoutEnv } from './src/data/aisWatchdog.js';
 import { keylessHudSummaryResponse } from './src/hudSummaryResponse.js';
@@ -1352,6 +1375,20 @@ const AISSTREAM_STALE_MS = 30 * 60 * 1000;
 const AIS_TRACK_SAMPLES = 64;
 const AIS_TRACK_MIN_GAP_SEC = 30;
 const AIS_TRACK_MIN_MOVE_M = 25;
+// Keyless public AIS fallback (Fintraffic Digitraffic, Baltic Sea) — served by
+// /api/ais-live when AISSTREAM_API_KEY is absent so the vessel/tanker layer is
+// never dark keyless. Fresh window is shorter than the client's 60 s poll; the
+// stale window covers a transient upstream outage.
+const DIGITRAFFIC_FRESH_MS = 20_000;
+const DIGITRAFFIC_STALE_MS = 10 * 60_000;
+const DIGITRAFFIC_META_TTL_MS = 6 * 60 * 60_000;
+const DIGITRAFFIC_MAX_BYTES = 2 * 1024 * 1024;
+/** @type {{rows: Array<Object>, fetchedAt: number, newestPositionAt: string|null}|null} */
+let _digitrafficSnapshot = null;
+/** @type {{byMmsi: Map<string, Object>, fetchedAt: number}|null} */
+let _digitrafficMeta = null;
+/** @type {Promise<{rows: Array<Object>, fetchedAt: number, newestPositionAt: string|null}>|null} */
+let _digitrafficInFlight = null;
 // Watchdog budgets (policy lives in src/data/aisWatchdog.js). Silence is
 // REPORTED quickly and ACTED ON slowly: a dead feed must read as dead within
 // ~2 min, but recycling the socket is throttled so recovery can never become a
@@ -2185,7 +2222,22 @@ function firmsProxy() {
           }
 
           if (!key) {
-            sendJson(503, { error: 'no_key' });
+            // Keyless install: honest not-configured state. HTTP 200 (not 503)
+            // because an absent key is a permanent configuration state, not an
+            // outage — and a 503 makes every browser log a failed resource load.
+            // `error:'no_key'` + `keyRequired:true` keep the client's
+            // "KEY REQUIRED" state; the legacy 503 body still carries the shape.
+            sendJson(200, {
+              error: 'no_key',
+              keyRequired: true,
+              hasKey: false,
+              count: 0,
+              fires: [],
+              sources: [],
+              fetchedAt: null,
+              stale: false,
+              ttlMs: TTL_MS,
+            });
             return;
           }
 
@@ -4850,19 +4902,166 @@ function adsbLolProxy() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Keyless public AIS fallback (Fintraffic Digitraffic — Baltic Sea)
+// ---------------------------------------------------------------------------
+const DIGITRAFFIC_REQUEST_HEADERS = Object.freeze({
+  'User-Agent': DIGITRAFFIC_USER_AGENT,
+  // Digitraffic answers 406 unless the request declares gzip encoding.
+  'Accept-Encoding': 'gzip',
+  Accept: 'application/json',
+});
+
+async function fetchDigitrafficVesselsMeta() {
+  const now = Date.now();
+  if (_digitrafficMeta && now - _digitrafficMeta.fetchedAt <= DIGITRAFFIC_META_TTL_MS) {
+    return _digitrafficMeta.byMmsi;
+  }
+  try {
+    const payload = await fetchRegionalJson(DIGITRAFFIC_VESSELS_URL, {
+      headers: DIGITRAFFIC_REQUEST_HEADERS,
+      timeoutMs: 12_000,
+      maxBytes: DIGITRAFFIC_MAX_BYTES,
+    });
+    _digitrafficMeta = { byMmsi: indexDigitrafficMetadata(payload), fetchedAt: Date.now() };
+  } catch (error) {
+    console.warn('[AIS:digitraffic] vessel metadata fetch failed:', error?.message || error);
+  }
+  return _digitrafficMeta?.byMmsi || new Map();
+}
+
+async function fetchDigitrafficSnapshot() {
+  const now = Date.now();
+  if (_digitrafficSnapshot && now - _digitrafficSnapshot.fetchedAt <= DIGITRAFFIC_FRESH_MS) {
+    return _digitrafficSnapshot;
+  }
+  if (_digitrafficInFlight) return _digitrafficInFlight;
+  _digitrafficInFlight = (async () => {
+    try {
+      const [locationsPayload, metaByMmsi] = await Promise.all([
+        fetchRegionalJson(DIGITRAFFIC_LOCATIONS_URL, {
+          headers: DIGITRAFFIC_REQUEST_HEADERS,
+          timeoutMs: 12_000,
+          maxBytes: DIGITRAFFIC_MAX_BYTES,
+        }),
+        fetchDigitrafficVesselsMeta(),
+      ]);
+      const rows = normalizeDigitrafficAis(locationsPayload, metaByMmsi);
+      if (!rows.length) throw new Error('Digitraffic returned no vessel positions');
+      _digitrafficSnapshot = {
+        rows,
+        fetchedAt: Date.now(),
+        newestPositionAt: rows[0]?.last_position_UTC || null,
+      };
+      return _digitrafficSnapshot;
+    } finally {
+      _digitrafficInFlight = null;
+    }
+  })();
+  return _digitrafficInFlight;
+}
+
+function digitrafficPayload(snapshot, { status, now }) {
+  return {
+    rows: snapshot.rows,
+    source: 'Digitraffic',
+    sourceLabel: DIGITRAFFIC_SOURCE_LABEL,
+    provider: 'digitraffic',
+    coverage: DIGITRAFFIC_COVERAGE,
+    attribution: DIGITRAFFIC_ATTRIBUTION,
+    status,
+    error: status === 'live'
+      ? null
+      : (status === 'stale' ? 'Digitraffic refresh failed — serving cached vessels' : 'Digitraffic AIS unavailable'),
+    refreshing: status !== 'live',
+    newestPositionAt: snapshot.newestPositionAt,
+    lastMessageAt: snapshot.fetchedAt,
+    silentForMs: status === 'live' ? 0 : Math.max(0, now - snapshot.fetchedAt),
+    reconnectAttempt: 0,
+    nextAttemptAt: null,
+    staleAfterMs: DIGITRAFFIC_STALE_MS,
+    watchdog: 'keyless-poller',
+  };
+}
+
+async function serveKeylessDigitrafficAis(incoming, res) {
+  const send = (statusCode, body) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(body));
+  };
+  if (incoming.pathname === '/track' || incoming.pathname.startsWith('/track/')) {
+    const mmsi = String(incoming.searchParams.get('mmsi') || '').trim();
+    if (!/^\d{5,10}$/.test(mmsi)) {
+      send(400, { error: 'mmsi query param required', samples: [] });
+      return;
+    }
+    // Digitraffic locations carry only the latest fix — no history is kept
+    // server-side, so the track is empty; the client draws from live polls.
+    send(200, { mmsi, samples: [], source: DIGITRAFFIC_SOURCE_LABEL, keyless: true, retainedSec: 0 });
+    return;
+  }
+  const now = Date.now();
+  const startedAt = now;
+  try {
+    const snapshot = await fetchDigitrafficSnapshot();
+    const fresh = now - snapshot.fetchedAt <= DIGITRAFFIC_FRESH_MS;
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > 1500) {
+      console.log(`[AIS:digitraffic] slow response: ${elapsed}ms (rows ${snapshot.rows.length}, snapshot age ${Date.now() - snapshot.fetchedAt}ms)`);
+    }
+    send(200, digitrafficPayload(snapshot, { status: fresh ? 'live' : 'stale', now }));
+  } catch (error) {
+    const stale = _digitrafficSnapshot;
+    if (stale && now - stale.fetchedAt <= DIGITRAFFIC_STALE_MS) {
+      send(200, digitrafficPayload(stale, { status: 'stale', now }));
+      return;
+    }
+    console.warn('[AIS:digitraffic] keyless fetch failed:', error?.message || error);
+    send(502, {
+      rows: [],
+      source: 'Digitraffic',
+      sourceLabel: DIGITRAFFIC_SOURCE_LABEL,
+      provider: 'digitraffic',
+      coverage: DIGITRAFFIC_COVERAGE,
+      attribution: DIGITRAFFIC_ATTRIBUTION,
+      status: 'down',
+      error: 'Digitraffic open AIS is temporarily unavailable',
+      refreshing: false,
+      newestPositionAt: null,
+      lastMessageAt: null,
+      silentForMs: null,
+      reconnectAttempt: 0,
+      nextAttemptAt: null,
+      staleAfterMs: DIGITRAFFIC_STALE_MS,
+      watchdog: 'keyless-poller',
+    });
+  }
+}
+
 /**
  * Vite plugin: AISStream live vessel cache.
  *
  * AISStream does not support browser CORS and requires a private API key, so
  * the Vite server keeps one backend websocket open and exposes a same-origin
  * JSON snapshot to the Cesium layer.
+ *
+ * Keyless fallback: when AISSTREAM_API_KEY is unset, the same endpoint serves
+ * the public Fintraffic Digitraffic open AIS feed (Baltic Sea, no key, no
+ * sign-up) with an honest coverage note instead of a 503.
  */
 function aisLiveProxy() {
   function install(middlewares) {
     middlewares.use('/api/ais-live', async (req, res) => {
       try {
-        ensureAisStreamConnection();
         const incoming = new URL(req.url || '', 'http://localhost');
+        // Keyless deployments serve the public Digitraffic AIS feed.
+        if (!process.env.AISSTREAM_API_KEY) {
+          await serveKeylessDigitrafficAis(incoming, res);
+          return;
+        }
+        ensureAisStreamConnection();
 
         // Track sub-route MUST be handled before the rows snapshot — this
         // mount prefix-matches every subpath, so without this branch
@@ -7720,6 +7919,354 @@ function keySetupEndpoint() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Keyless public geocoder proxy (Nominatim → Photon → Overpass)
+// ---------------------------------------------------------------------------
+const GEOCODE_CACHE_MS = 10 * 60_000;
+const GEOCODE_REVERSE_CACHE_MS = 24 * 60 * 60_000;
+const GEOCODE_STALE_MS = 6 * 60 * 60_000;
+const GEOCODE_MAX_CACHE = 800;
+const GEOCODE_MAX_RESULTS = 10;
+const GEOCODE_MAX_QUERY_LENGTH = 160;
+const GEOCODE_MAX_BYTES = 512 * 1024;
+const _geocodeCache = new Map();
+const _geocodeInFlight = new Map();
+const _geocodeRateLimiter = makeRateLimiter({ windowMs: 60_000, max: 60, globalMax: 240 });
+
+function trimGeocodeCache() {
+  while (_geocodeCache.size > GEOCODE_MAX_CACHE) {
+    const oldest = _geocodeCache.keys().next().value;
+    if (oldest === undefined) break;
+    _geocodeCache.delete(oldest);
+  }
+}
+
+function geocodeHeaders() {
+  return {
+    'User-Agent': GEOCODE_USER_AGENT,
+    'Accept-Language': 'en',
+    Accept: 'application/json',
+  };
+}
+
+/**
+ * Serialize one Nominatim call through the shared 1 req/s slot (the same queue
+ * the regional briefing reverse-geocoder uses) so all Nominatim traffic from
+ * this server honours the public usage policy.
+ */
+function withNominatimSlot(task) {
+  const run = _nominatimQueue.then(async () => {
+    const waitMs = Math.max(0, 1100 - (Date.now() - _nominatimLastRequestAt));
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    _nominatimLastRequestAt = Date.now();
+    return task();
+  });
+  _nominatimQueue = run.catch(() => null);
+  return run;
+}
+
+function geocodeBiasFromParams(params) {
+  let lat = requiredFiniteQueryNumber(params, 'lat');
+  if (lat === null) lat = requiredFiniteQueryNumber(params, 'latitude');
+  let lon = requiredFiniteQueryNumber(params, 'lon');
+  if (lon === null) lon = requiredFiniteQueryNumber(params, 'lng');
+  if (lon === null) lon = requiredFiniteQueryNumber(params, 'longitude');
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return { lat, lon };
+}
+
+async function nominatimSearch(query, bias, limit) {
+  const params = new URLSearchParams({
+    q: query,
+    format: 'jsonv2',
+    addressdetails: '1',
+    limit: String(limit),
+    'accept-language': 'en',
+  });
+  if (bias) {
+    // A ±0.6° viewbox (≈65 km) nudges same-named places toward what the user
+    // is looking at without excluding the rest of the world (bounded=0).
+    const dLat = 0.6;
+    const dLon = Math.min(2, Math.max(0.6, 0.6 / Math.max(0.2, Math.cos((bias.lat * Math.PI) / 180))));
+    const west = (bias.lon - dLon).toFixed(4);
+    const east = (bias.lon + dLon).toFixed(4);
+    const north = Math.min(89.9, bias.lat + dLat).toFixed(4);
+    const south = Math.max(-89.9, bias.lat - dLat).toFixed(4);
+    params.set('viewbox', `${west},${north},${east},${south}`);
+    params.set('bounded', '0');
+  }
+  const payload = await withNominatimSlot(() => fetchRegionalJson(`${NOMINATIM_SEARCH_URL}?${params}`, {
+    headers: geocodeHeaders(),
+    timeoutMs: 8000,
+    maxBytes: GEOCODE_MAX_BYTES,
+  }));
+  return normalizeNominatimSearch(payload, { limit });
+}
+
+async function photonSearch(query, bias, limit) {
+  const params = new URLSearchParams({ q: query, limit: String(limit), lang: 'en' });
+  if (bias) {
+    params.set('lat', bias.lat.toFixed(4));
+    params.set('lon', bias.lon.toFixed(4));
+  }
+  const payload = await fetchRegionalJson(`${PHOTON_SEARCH_URL}?${params}`, {
+    headers: geocodeHeaders(),
+    timeoutMs: 8000,
+    maxBytes: GEOCODE_MAX_BYTES,
+  });
+  return normalizePhotonSearch(payload, { limit });
+}
+
+async function overpassNameSearch(query, bias, limit) {
+  if (!bias) return [];
+  const escaped = query.replace(/["\\]/g, ' ').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').trim();
+  if (!escaped) return [];
+  const ql = `[out:json][timeout:8];nwr["name"~"${escaped}",i](around:50000,${bias.lat.toFixed(5)},${bias.lon.toFixed(5)});out center ${Math.min(limit, 5)};`;
+  for (const endpoint of OVERPASS_UPSTREAMS) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 9000);
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': GEOCODE_USER_AGENT,
+          Accept: 'application/json',
+        },
+        body: `data=${encodeURIComponent(ql)}`,
+        signal: controller.signal,
+      });
+      if (!response.ok) continue;
+      const payload = await readResponseJsonCapped(response, GEOCODE_MAX_BYTES);
+      const results = normalizeOverpassSearch(payload, { limit });
+      if (results.length) return results;
+    } catch {
+      /* try the next mirror */
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+  return [];
+}
+
+async function fetchForwardGeocode(query, bias) {
+  const limit = 5;
+  const failures = [];
+  try {
+    const results = await nominatimSearch(query, bias, limit);
+    if (results.length) return { provider: 'nominatim', results, detail: null };
+    failures.push('nominatim: no results');
+  } catch (error) {
+    failures.push(`nominatim: ${error?.message || 'failed'}`);
+  }
+  try {
+    const results = await photonSearch(query, bias, limit);
+    if (results.length) return { provider: 'photon', results, detail: null };
+    failures.push('photon: no results');
+  } catch (error) {
+    failures.push(`photon: ${error?.message || 'failed'}`);
+  }
+  if (bias) {
+    try {
+      const results = await overpassNameSearch(query, bias, limit);
+      if (results.length) return { provider: 'overpass', results, detail: null };
+    } catch {
+      /* fall through */
+    }
+  }
+  return { provider: null, results: [], detail: failures.join('; ') || null };
+}
+
+async function fetchReverseGeocode(lat, lon) {
+  try {
+    const params = new URLSearchParams({
+      format: 'jsonv2',
+      lat: lat.toFixed(5),
+      lon: lon.toFixed(5),
+      zoom: '14',
+      addressdetails: '1',
+      'accept-language': 'en',
+    });
+    const payload = await withNominatimSlot(() => fetchRegionalJson(`${NOMINATIM_REVERSE_URL}?${params}`, {
+      headers: geocodeHeaders(),
+      timeoutMs: 8000,
+      maxBytes: GEOCODE_MAX_BYTES,
+    }));
+    const place = normalizeNominatimReverse(payload);
+    if (place) return place;
+  } catch {
+    /* fall through to Photon */
+  }
+  try {
+    const params = new URLSearchParams({ lat: lat.toFixed(5), lon: lon.toFixed(5), limit: '1', lang: 'en' });
+    const payload = await fetchRegionalJson(`${PHOTON_REVERSE_URL}?${params}`, {
+      headers: geocodeHeaders(),
+      timeoutMs: 8000,
+      maxBytes: GEOCODE_MAX_BYTES,
+    });
+    return normalizePhotonReverse(payload, { lat, lon });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Vite plugin: keyless public geocoder.
+ *
+ *   GET /api/geocode?q=<place>[&lat=&lon=&limit=]
+ *     → { query, provider, attribution, fetchedAt, results: [{ lat, lon, label,
+ *         primaryName, types, viewport, ... }] }
+ *   GET /api/geocode/reverse?lat=&lon=
+ *     → { lat, lon, label, name, address, provider, attribution, fetchedAt }
+ *
+ * Nominatim (1 req/s shared slot, in-memory cache) → Photon → Overpass (only
+ * for a view-biased search). No key, no sign-up, no filesystem writes.
+ */
+function geocodeProxy() {
+  function sendJson(res, statusCode, body, extraHeaders = {}) {
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    });
+    res.end(JSON.stringify(body));
+  }
+
+  async function handleForward(url, res) {
+    const rawQuery = url.searchParams.get('q') ?? url.searchParams.get('query') ?? '';
+    const query = rawQuery
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, GEOCODE_MAX_QUERY_LENGTH);
+    if (!query) {
+      sendJson(res, 400, { error: 'q query param required', results: [] });
+      return;
+    }
+    const bias = geocodeBiasFromParams(url.searchParams);
+    const limit = clampInt(url.searchParams.get('limit'), 1, GEOCODE_MAX_RESULTS, 5);
+    const biasKey = bias ? `${bias.lat.toFixed(2)},${bias.lon.toFixed(2)}` : '';
+    const key = `f|${query.toLowerCase()}|${biasKey}`;
+    const now = Date.now();
+    const cached = _geocodeCache.get(key);
+    if (cached && now - cached.cachedAt <= GEOCODE_CACHE_MS) {
+      sendJson(res, 200, { ...cached.payload, results: cached.payload.results.slice(0, limit) }, {
+        'Cache-Control': 'public, max-age=300',
+        'X-Geocode-Cache': 'HIT',
+      });
+      return;
+    }
+    const request = coalesceProxyRequest(_geocodeInFlight, key, async () => {
+      const outcome = await fetchForwardGeocode(query, bias);
+      const payload = {
+        query,
+        provider: outcome.provider,
+        attribution: GEOCODE_ATTRIBUTION,
+        fetchedAt: Date.now(),
+        results: outcome.results,
+        ...(outcome.results.length ? {} : { detail: outcome.detail }),
+      };
+      if (outcome.results.length) {
+        _geocodeCache.set(key, { payload, cachedAt: Date.now() });
+        trimGeocodeCache();
+      }
+      return payload;
+    });
+    try {
+      const payload = await request.promise;
+      sendJson(res, 200, { ...payload, results: payload.results.slice(0, limit) }, {
+        'Cache-Control': 'public, max-age=300',
+        'X-Geocode-Cache': request.shared ? 'INFLIGHT' : 'MISS',
+      });
+    } catch (error) {
+      console.warn('[geocode] forward lookup failed:', error?.message || error);
+      if (cached && now - cached.cachedAt <= GEOCODE_STALE_MS) {
+        sendJson(res, 200, { ...cached.payload, stale: true, results: cached.payload.results.slice(0, limit) }, {
+          'X-Geocode-Cache': 'STALE',
+        });
+        return;
+      }
+      sendJson(res, 503, { error: 'Geocoder temporarily unavailable', results: [] });
+    }
+  }
+
+  async function handleReverse(url, res) {
+    const lat = requiredFiniteQueryNumber(url.searchParams, 'lat');
+    const lon = requiredFiniteQueryNumber(url.searchParams, 'lon');
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)
+      || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      sendJson(res, 400, { error: 'Valid lat and lon query params are required' });
+      return;
+    }
+    const key = `r|${lat.toFixed(4)},${lon.toFixed(4)}`;
+    const now = Date.now();
+    const cached = _geocodeCache.get(key);
+    if (cached && now - cached.cachedAt <= GEOCODE_REVERSE_CACHE_MS) {
+      sendJson(res, 200, cached.payload, { 'Cache-Control': 'public, max-age=3600', 'X-Geocode-Cache': 'HIT' });
+      return;
+    }
+    const request = coalesceProxyRequest(_geocodeInFlight, key, async () => {
+      const place = await fetchReverseGeocode(lat, lon);
+      const payload = place
+        ? { ...place, fetchedAt: Date.now() }
+        : {
+          lat, lon, label: null, name: null, address: null,
+          provider: null, attribution: GEOCODE_ATTRIBUTION, fetchedAt: Date.now(),
+        };
+      _geocodeCache.set(key, { payload, cachedAt: Date.now() });
+      trimGeocodeCache();
+      return payload;
+    });
+    try {
+      const payload = await request.promise;
+      sendJson(res, 200, payload, {
+        'Cache-Control': 'public, max-age=3600',
+        'X-Geocode-Cache': request.shared ? 'INFLIGHT' : 'MISS',
+      });
+    } catch (error) {
+      console.warn('[geocode] reverse lookup failed:', error?.message || error);
+      if (cached && now - cached.cachedAt <= GEOCODE_STALE_MS) {
+        sendJson(res, 200, { ...cached.payload, stale: true }, { 'X-Geocode-Cache': 'STALE' });
+        return;
+      }
+      sendJson(res, 503, { error: 'Geocoder temporarily unavailable' });
+    }
+  }
+
+  function install(middlewares) {
+    middlewares.use('/api/geocode', async (req, res) => {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+      if (!_geocodeRateLimiter(clientKey(req))) {
+        sendJson(res, 429, { error: 'Rate limit exceeded', results: [] }, { 'Retry-After': '10' });
+        return;
+      }
+      const incoming = new URL(req.url || '', 'http://localhost');
+      // Sub-route handled before the forward search: the mount prefix-matches
+      // every subpath, so /api/geocode/reverse would otherwise be answered as
+      // a forward lookup with no `q`.
+      if (incoming.pathname === '/reverse' || incoming.pathname.startsWith('/reverse/')) {
+        await handleReverse(incoming, res);
+        return;
+      }
+      await handleForward(incoming, res);
+    });
+  }
+
+  return {
+    name: 'geocode-proxy',
+    configureServer(server) {
+      install(server.middlewares);
+    },
+    configurePreviewServer(server) {
+      install(server.middlewares);
+    },
+  };
+}
+
 /**
  * Plugin factories used by the TanStack Start host.
  * Keys come from process.env (optional POWER UP panel / platform env).
@@ -7735,6 +8282,7 @@ export function gevProxyPlugins() {
     terrainHeightsProxy(),
     adsbdbProxy(),
     overpassProxy(),
+    geocodeProxy(),
     militaryInstallationsProxy(),
     regionalBriefProxy(),
     weatherEffectsProxy(),

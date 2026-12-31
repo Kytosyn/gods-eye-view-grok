@@ -438,6 +438,12 @@ export function createFirmsHeatmapLayer({
       }
 
       const payload = await response.json();
+      if (payload?.error === 'no_key' || payload?.keyRequired === true) {
+        _keyRequired = true;
+        _error = null;
+        _stale = false;
+        return;
+      }
       _keyRequired = false;
       _error = null;
       _stale = Boolean(payload?.stale);

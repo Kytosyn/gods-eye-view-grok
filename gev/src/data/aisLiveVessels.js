@@ -656,6 +656,9 @@ const aisLiveVesselsLayer = {
       error: state.error,
       stale: state.stale,
       status: state.firstConnectPhase === 'unavailable' ? 'unavailable' : undefined,
+      // Honest provider label: the keyless feed is Digitraffic (Baltic Sea),
+      // not AISStream — the layer panel reads "LIVE · <source>".
+      source: state.sourceLabel || undefined,
       transportStatus: state.transportStatus,
       lastMessageAt: state.lastMessageAt,
       rawRowCount: state.rawRowCount,
@@ -685,6 +688,9 @@ const state = {
   lastMessageAt: null,
   rawRowCount: 0,
   acceptedRowCount: 0,
+  /** Server-side feed provider label when it differs from the layer default
+   * (keyless deployments serve Digitraffic open AIS, not AISStream). */
+  sourceLabel: null,
   /** Monotonic enable/reset owner for requests and first-connect timers. */
   sessionId: 0,
   /** @type {'idle'|'loading'|'ready'|'unavailable'} */
@@ -902,6 +908,9 @@ function applyAisFeedSnapshot(viewer, payload) {
   state.loaded = true;
   state.loadingLabel = '';
   state.transportStatus = snapshot.transportStatus;
+  if (typeof payload?.sourceLabel === 'string' && payload.sourceLabel.trim()) {
+    state.sourceLabel = payload.sourceLabel.trim();
+  }
   state.nextAttemptAt = Number(payload?.nextAttemptAt) || null;
   state.lastMessageAt = snapshot.lastMessageAt;
   state.rawRowCount = snapshot.rawRowCount;

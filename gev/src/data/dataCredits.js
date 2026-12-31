@@ -47,7 +47,10 @@ export const DATA_CREDITS = [
     key: 'aisstream',
     html:
       'Live vessels (AIS): ' +
-      '<a href="https://aisstream.io" target="_blank" rel="noopener">AISStream.io</a>',
+      '<a href="https://aisstream.io" target="_blank" rel="noopener">AISStream.io</a> ' +
+      'when an operator key is configured; keyless Baltic Sea coverage: ' +
+      '<a href="https://www.digitraffic.fi/en/ais/" target="_blank" rel="noopener">Fintraffic Digitraffic</a> ' +
+      '(open AIS data, CC BY 4.0)',
   },
   {
     key: 'celestrak',
@@ -87,6 +90,15 @@ export const DATA_CREDITS = [
       'Cockpit place context: ' +
       '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a> ' +
       'via Nominatim (ODbL 1.0)',
+  },
+  {
+    key: 'geocode-osm',
+    html:
+      'Open search &amp; reverse geocoding: ' +
+      '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap contributors</a> ' +
+      'via <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener">Nominatim</a>, ' +
+      '<a href="https://photon.komoot.io/" target="_blank" rel="noopener">Photon</a> and ' +
+      '<a href="https://overpass-api.de/" target="_blank" rel="noopener">Overpass</a> (ODbL 1.0)',
   },
   {
     key: 'open-meteo',

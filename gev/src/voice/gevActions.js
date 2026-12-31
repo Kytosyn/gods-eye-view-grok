@@ -1266,13 +1266,24 @@ async function resolveRadioLocation(args = {}, coordinates = radioCoordinatePair
   if (known) return known;
   if (!query) return null;
   const apiKey = window.__GOOGLE_MAPS_API_KEY__ || import.meta.env.GOOGLE_MAPS_API_KEY;
-  if (!apiKey) throw new Error('No Google Maps API key available for Radio location search');
   const controller = new AbortController();
   const cancelFromTurn = () => controller.abort();
   if (options.signal?.aborted) throw radioAbortError();
   options.signal?.addEventListener('abort', cancelFromTurn, { once: true });
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
+    if (!apiKey) {
+      // Keyless public geocoder (Nominatim → Photon → Overpass).
+      const params = new URLSearchParams({ q: query, limit: '1' });
+      const response = await fetch(`/api/geocode?${params}`, { signal: controller.signal });
+      const body = await response.json().catch(() => null);
+      if (!radioActionIsCurrent(options)) throw radioAbortError();
+      const hit = response.ok && Array.isArray(body?.results)
+        ? body.results.find((entry) => Number.isFinite(entry?.lat) && Number.isFinite(entry?.lon))
+        : null;
+      if (!hit) return null;
+      return { lat: hit.lat, lon: hit.lon, label: hit.label || query, country: '' };
+    }
     const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(query)}&key=${apiKey}`;
     const response = await fetch(url, { signal: controller.signal });
     const body = await response.json();
@@ -2940,13 +2951,41 @@ function inferCountry(latitude, longitude) {
 
 async function reverseGeocode(latitude, longitude) {
   const apiKey = window.__GOOGLE_MAPS_API_KEY__;
-  if (!apiKey || !Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
   const key = reverseGeocodeKey(latitude, longitude);
   if (reverseGeocodeCache.has(key)) return reverseGeocodeCache.get(key);
   if (reverseGeocodeInFlight.has(key)) return reverseGeocodeInFlight.get(key);
 
   const request = (async () => {
     try {
+      if (!apiKey) {
+        // Keyless reverse geocode via the public /api/geocode/reverse proxy
+        // (Nominatim → Photon) — the cockpit brief must work on keyless deploys.
+        const params = new URLSearchParams({ lat: latitude.toFixed(5), lon: longitude.toFixed(5) });
+        const response = await fetchWithTimeout(`/api/geocode/reverse?${params}`, {}, 5000);
+        if (!response.ok) {
+          reverseGeocodeCache.set(key, null);
+          return null;
+        }
+        const data = await response.json();
+        const label = typeof data?.label === 'string' && data.label.trim() ? data.label.trim() : null;
+        if (!label) {
+          reverseGeocodeCache.set(key, null);
+          return null;
+        }
+        const address = data.address || {};
+        const place = {
+          formattedAddress: data.label || null,
+          locality: address.city || address.town || address.village || address.neighbourhood || null,
+          region: address.state || null,
+          country: address.country || null,
+          types: [],
+          labels: [data.label],
+          streetLabels: address.road ? [address.road] : [],
+        };
+        reverseGeocodeCache.set(key, place);
+        return place;
+      }
       const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${encodeURIComponent(`${latitude},${longitude}`)}&key=${apiKey}`;
       const response = await fetchWithTimeout(url, {}, 5000);
       const data = await response.json();

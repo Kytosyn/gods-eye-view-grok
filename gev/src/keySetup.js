@@ -147,6 +147,14 @@ export async function initKeySetup({ documentRef = globalThis.document, fetchImp
   const chip = documentRef?.getElementById?.('key-setup-chip');
   const root = documentRef?.getElementById?.('key-setup');
   if (!chip || !root || root.dataset.initialized === 'true') return null;
+  // Production builds have no /api/setup/* endpoint (dev-only, loopback-only).
+  // Retire the surface without a request: polling an absent route made every
+  // production page log a failed 404 resource load.
+  if (import.meta.env?.PROD && !fetchImpl) {
+    chip.remove();
+    root.remove();
+    return null;
+  }
   root.dataset.initialized = 'true';
   const doFetch = fetchImpl || globalThis.fetch?.bind(globalThis);
 

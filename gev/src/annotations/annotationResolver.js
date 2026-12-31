@@ -600,16 +600,74 @@ function ringAreaM2(ring) {
 }
 
 /**
- * Forward-geocode a place name via Google Geocoding, biased to the current
- * viewport so "the marina" resolves near where the user is looking.
+ * Parse a "swLat,swLng|neLat,neLng" bias string into the view centre for the
+ * keyless `/api/geocode` request.
+ */
+function biasCenter(biasRect) {
+  if (!biasRect) return null;
+  const [sw, ne] = String(biasRect).split('|').map((part) => part.split(',').map(Number));
+  if (!sw || !ne) return null;
+  const lat = (sw[0] + ne[0]) / 2;
+  const lon = (sw[1] + ne[1]) / 2;
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+}
+
+/**
+ * Keyless forward geocode via the server's /api/geocode proxy (Nominatim →
+ * Photon → Overpass) — the fallback branch of geocodePlace when no Google key
+ * is configured. Returns the same place shape as the keyed path, or null.
+ */
+async function geocodePlaceKeyless(query, biasRect, signal, cacheKey) {
+  const params = new URLSearchParams({ q: query, limit: '1' });
+  const center = biasCenter(biasRect);
+  if (center) {
+    params.set('lat', center.lat.toFixed(4));
+    params.set('lon', center.lon.toFixed(4));
+  }
+  try {
+    const response = await fetch(`/api/geocode?${params}`, { signal });
+    if (!response.ok) {
+      negCache(geocodeCache, cacheKey, signal, false); // transient
+      return null;
+    }
+    const data = await response.json();
+    const hit = Array.isArray(data?.results)
+      ? data.results.find((entry) => Number.isFinite(entry?.lat) && Number.isFinite(entry?.lon))
+      : null;
+    if (!hit) {
+      negCache(geocodeCache, cacheKey, signal, true); // definitive no-match
+      return null;
+    }
+    const place = {
+      lat: hit.lat,
+      lon: hit.lon,
+      label: shortLabel(hit.label),
+      primaryName: hit.primaryName || shortLabel(hit.label),
+      types: Array.isArray(hit.types) ? hit.types : [],
+      viewport: normalizeGeocodeViewport(hit.viewport),
+    };
+    cacheWrite(geocodeCache, cacheKey, place);
+    return place;
+  } catch {
+    negCache(geocodeCache, cacheKey, signal, false); // network/abort — transient
+    return null;
+  }
+}
+
+/**
+ * Forward-geocode a place name via Google Geocoding (when a key exists) or
+ * the keyless public geocoder, biased to the current viewport so "the marina"
+ * resolves near where the user is looking.
  */
 async function geocodePlace(query, biasRect, signal) {
   const apiKey = window.__GOOGLE_MAPS_API_KEY__ || import.meta.env.GOOGLE_MAPS_API_KEY;
-  if (!apiKey) return null;
 
   const cacheKey = `${query.toLowerCase()}|${biasRect || ''}`;
   const cached = cacheRead(geocodeCache, cacheKey);
   if (cached !== undefined) return cached;
+
+  if (!apiKey) return geocodePlaceKeyless(query, biasRect, signal, cacheKey);
 
   let url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(query)}&key=${apiKey}`;
   if (biasRect) url += `&bounds=${biasRect}`;
