@@ -114,7 +114,7 @@ Verified (1 Jan 2027, this checkout):
 | `GET /api/firms` (keyless) | 200 `keyRequired:true` (was 503) |
 | Production preview (`:8081`, Nitro build) | `/api/geocode`, `/api/geocode/reverse`, `/api/ais-live`, `/api/firms` all 200 |
 | Browser render (Playwright, Chromium 1260, dev :8080 and preview :8081) | globe canvas renders with imagery (pixel stats: 87/96 desktop and 96/96 mobile cells carry detail), no page errors, desktop 1440×900 scrollWidth 1440, mobile 390×844 scrollWidth 390, 4-icon action row incl. Community link at 36×36. Search "Tokyo" → `📍 Tokyo Japan`; flights 10.2K, satellites 801, vessels "Digitraffic Open AIS (Baltic Sea) · just now · 756–758", FIRMS "KEY REQUIRED" |
-| Console errors | One only, environment-caused: `https://grok.com/grok-app-builder/extensions.js` blocked (grok.com answers 403 to this host). The branding injector is the pending platform-chrome decision — not app code |
+| Console errors | None after the chrome strip (t_75efc41f): the Grok branding injector that logged a blocked `grok.com/grok-app-builder/extensions.js` is removed from the build. `npm run test:browser` now fails on any console error, page error, `grok.com` request or `/__grok/` request — no exemption path (CoS review cycle 2, t_01991f70) |
 
 Still open after Stage 1:
 - ~~Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
@@ -166,11 +166,18 @@ What shipped:
   (`npm run test:browser [-- --url <base>] [--out <dir>]`). No `/workspace`
   dependency: Chromium is discovered from `GEV_CHROMIUM_EXECUTABLE` /
   Playwright cache; screenshots + `report.json` land in `artifacts/globe-smoke`.
-  13 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
-  mobile overflow, keyless search "Tokyo" (`/api/geocode` 200), aircraft layer
-  count, satellites layer count, vessel layer UI + `/api/ais-live` payload
-  (keyless Digitraffic), no page errors, no app console errors, no failed API
-  requests. Platform-chrome `extensions.js` failures are classified separately.
+  18 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
+  mobile overflow, desktop action row + `#community-btn` GitHub link, keyless
+  search "Tokyo" (`/api/geocode` 200), aircraft layer count, satellites layer
+  count, vessel layer UI + `/api/ais-live` payload (keyless Digitraffic), FIRMS
+  honest state (`UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED` keyless),
+  no page errors, no console errors, no failed API requests, no `grok.com` /
+  `/__grok/` network requests, and PWA identity (`/manifest.webmanifest` 200
+  JSON "God's Eye View", `/__grok/manifest.webmanifest` 404). Every console
+  error and page error is a failure; the earlier `grok-app-builder/extensions.js`
+  exemption and the `platformChrome` report fields are gone (CoS review cycle 2,
+  card t_01991f70). Pure rules live in `scripts/globe-smoke-rules.mjs` with unit
+  tests in `scripts/globe-smoke-rules.test.mjs`.
 - **Template test hygiene** — the inherited injector tests now isolate the
   workspace identity (an empty cwd) instead of inheriting this app's
   `src/lib/og/site.json` + `public/og.jpg`; the two og-skill-doc tests skip
@@ -191,8 +198,41 @@ Verified (1 Jan 2027, this checkout):
 | `npm run lint` | pass (0 errors, 0 warnings) |
 | `npm run build` | pass; `.vercel/output` re-emitted |
 | `npm run check:auth` (dev :8080) | agree — sign-in off |
-| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 app console errors (3 platform-chrome `extensions.js` blocked-resource warnings only) |
-| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)` |
+| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass at Stage 2** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 console errors. Numbers superseded by the cycle 2 run below (18 checks; the Grok inspector script was removed in cycle 1 and is now a hard failure in cycle 2) |
+| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass at Stage 2** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)`; superseded by the cycle 2 run below |
+
+CoS review cycle 2 — `globe-smoke` tightened (1 Jan 2027, card t_01991f70, branch
+`bot/t_01991f70`):
+
+- The Grok platform-chrome exemption is deleted from `scripts/globe-smoke.mjs`:
+  `PLATFORM_CHROME_RE` and the `platformChrome` reclassification/report fields
+  (`platformChrome.warnings`, `platformChrome.failedRequests`) are gone. Every
+  console `error`, every `pageerror` and every failed `/api/` request fails the
+  run.
+- Network capture: `page.on("request")` records every request into
+  `report.json` (`requests`); the new `network.noGrokRequests` check fails when
+  any URL matches `grok.com` or contains `/__grok/`, listing the offending URLs
+  (`detail.requests` and `grokRequests`).
+- PWA identity against the server under test: `pwa.manifest.identity`
+  (`GET /manifest.webmanifest` → 200 JSON with `name`/`short_name` "God's Eye
+  View") and `pwa.manifest.noGrokPath` (`GET /__grok/manifest.webmanifest` →
+  404).
+- Action row and FIRMS state are now explicit browser checks
+  (`actionRow.desktop` incl. `#community-btn` 36×36 GitHub link,
+  `layer.firms.state` keyless `KEY REQUIRED` or live counts), matching the
+  Stage 1 acceptance list. `scripts/globe-smoke.mjs` now runs 18 checks.
+- Pure rules moved to `scripts/globe-smoke-rules.mjs`, covered by 4 unit tests
+  in `scripts/globe-smoke-rules.test.mjs`.
+
+Verified (1 Jan 2027, branch `bot/t_01991f70`, built preview `:8081` from this
+branch):
+
+| Check | Result |
+|---|---|
+| `npm run test:browser -- --url http://127.0.0.1:8081` | **18/18 pass** — desktop + mobile render, action row incl. `#community-btn` 36×36 → `https://github.com/Kytosyn/gods-eye-view-grok`, search Tokyo → `📍 Tokyo Japan`, flights 7.5K (OpenSky), satellites 801 (CelesTrak), vessels 761 (`Digitraffic Open AIS (Baltic Sea)`), FIRMS `UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED`, no overflow (1440/1440, 390/390), `consoleErrors: []`, `pageErrors: []`, `grokRequests: []` (0 of 1180 recorded requests), `/manifest.webmanifest` 200 `application/manifest+json` "God's Eye View", `/__grok/manifest.webmanifest` 404; no `platformChrome` key in report.json |
+| Negative proof: same `globe-smoke.mjs` vs build of pre-chrome-strip `d07563e` (`:8082`) | **exit 1 — 14/18 pass, 4 fail**: `console.noAppErrors` (4× `Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`), `network.noGrokRequests` (4× `https://grok.com/grok-app-builder/extensions.js`), `pwa.manifest.identity` (404 `text/html`, no name), `pwa.manifest.noGrokPath` (200 `{"name":"Grok App","short_name":"Grok App"}`) |
+| `npm test` (build present) | **pass — 299 tests, 295 pass, 0 fail, 4 skipped** (193 scripts incl. the 2 built-chrome tests now run, 51 gev, 55 ts); before this card 295 tests, 289 pass, 0 fail, 6 skipped |
+| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 14/14) |
 
 Still open after Stage 2:
 - `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
