@@ -23,5 +23,7 @@ jobs:
       # real Nitro function output (.vercel/output) and skips without it.
       - name: Build
         run: npm run build
+      - name: Deploy artifact check
+        run: npm run check:deploy
       - name: Unit tests
         run: npm test
