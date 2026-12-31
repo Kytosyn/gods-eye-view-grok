@@ -19,9 +19,14 @@ jobs:
         run: npm run typecheck
       - name: Lint
         run: npm run lint
-      - name: Unit tests
-        run: npm test
+      # Build before the unit tests: scripts/built-chrome.test.mjs checks the
+      # real Nitro function output (.vercel/output) and skips without it.
       - name: Build
         run: npm run build
+<<<<<<< HEAD
       - name: Deploy artifact check
         run: npm run check:deploy
+=======
+      - name: Unit tests
+        run: npm test
+>>>>>>> origin/main

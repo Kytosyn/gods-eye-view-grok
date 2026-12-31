@@ -8,7 +8,7 @@ import viteReact from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
 // @ts-expect-error JS plugin alongside the TS vite config
-import { grokPwaPlugin } from "./scripts/grok-pwa-plugin.mjs";
+import { pwaChromePlugin } from "./scripts/pwa-chrome-plugin.mjs";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { appEnvPlugin } from "./scripts/app-env-plugin.mjs";
 import { isMigrationFile } from "./scripts/migration-plan.mjs";
@@ -176,8 +176,7 @@ function authPopupPlugin(): Plugin {
 }
 
 // `0.0.0.0:8080` is the live-preview contract — don't change host/port.
-// The dev server starts once `src/router.tsx` and `src/routes/` exist — see
-// AGENTS.md § "First scaffold".
+// The dev server starts once `src/router.tsx` and `src/routes/` exist.
 export default defineConfig(({ command, isPreview, mode }) => {
   const loadedRoot = loadEnv(mode, workspaceRoot, "");
   const loadedGev = loadEnv(mode, join(workspaceRoot, "gev"), "");
@@ -239,8 +238,8 @@ export default defineConfig(({ command, isPreview, mode }) => {
     authPopupPlugin(),
     // Dev-only /__app-env, read by scripts/check-auth-invariant.mjs.
     appEnvPlugin(),
-    // PWA head + ?install=1 tutorial page; runs before Start/Nitro.
-    grokPwaPlugin(),
+    // Manifest route + PWA/OG head chrome; runs before Start/Nitro.
+    pwaChromePlugin(),
     tailwindcss(),
     tanstackStart(),
     ...(command === "build" || isPreview
