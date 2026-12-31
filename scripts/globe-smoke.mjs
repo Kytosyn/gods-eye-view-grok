@@ -30,9 +30,9 @@ import { checkedOutputPath, checkedUrl } from "./browser-guard.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-// Platform head chrome injects this script; on hosts that 403 it, the browser
-// logs one failed-resource console error that is not app code (Stage 1 note).
-const PLATFORM_CHROME_RE = /grok-app-builder\/extensions\.js/;
+// The product build injects no third-party script, so every failed request and
+// console error below is app code; report.json still carries the (always empty)
+// platformChrome fields for comparability with earlier smoke runs.
 
 function parseArgs(argv) {
   const args = {
@@ -116,9 +116,7 @@ function attachDiagnostics(page, label, sink) {
   );
   page.on("requestfailed", (req) => {
     const url = req.url().slice(0, 300);
-    const entry = { label, url, failure: req.failure()?.errorText || "failed" };
-    if (PLATFORM_CHROME_RE.test(url)) sink.platformChromeFailures.push(entry);
-    else sink.failedRequests.push(entry);
+    sink.failedRequests.push({ label, url, failure: req.failure()?.errorText || "failed" });
   });
   page.on("response", (res) => {
     const url = res.url();
@@ -307,7 +305,6 @@ async function main() {
     consoleWarnings: [],
     pageErrors: [],
     failedRequests: [],
-    platformChromeFailures: [],
     apiCalls: [],
   };
   const layers = {};
@@ -508,21 +505,10 @@ async function main() {
   if (fatal) addCheck("fatal", false, fatal);
 
   // ---- Console / page-error classification ---------------------------------
-  // A failed platform-chrome load (grok.com extensions.js) surfaces as one
-  // generic "Failed to load resource" browser console error; attribute it to
-  // the platform injector and keep every other console error a failure.
-  const platformFailures = sink.platformChromeFailures.length;
+  // Every console error is app code: the product build injects no third-party
+  // script, so there is no platform chrome to attribute failures to.
   const platformChromeWarnings = [];
-  const appConsoleErrors = [];
-  for (const entry of sink.consoleErrors) {
-    const isPlatformText = PLATFORM_CHROME_RE.test(entry.text);
-    const looksLikeBlockedResource = /Failed to load resource/i.test(entry.text);
-    if (isPlatformText || (looksLikeBlockedResource && platformFailures > 0 && sink.failedRequests.length === 0)) {
-      platformChromeWarnings.push(entry);
-    } else {
-      appConsoleErrors.push(entry);
-    }
-  }
+  const appConsoleErrors = sink.consoleErrors;
   const apiFailed = sink.failedRequests.filter((r) => r.url.startsWith(baseUrl) && /\/api\//.test(r.url));
   addCheck("console.noPageErrors", sink.pageErrors.length === 0, sink.pageErrors);
   addCheck("console.noAppErrors", appConsoleErrors.length === 0, {
@@ -552,7 +538,7 @@ async function main() {
     consoleErrors: appConsoleErrors,
     platformChrome: {
       warnings: platformChromeWarnings,
-      failedRequests: sink.platformChromeFailures,
+      failedRequests: [],
     },
     consoleWarnings: sink.consoleWarnings.slice(0, 20),
     pageErrors: sink.pageErrors,
