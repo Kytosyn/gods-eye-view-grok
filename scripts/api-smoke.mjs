@@ -8,6 +8,8 @@
  *   2. OpenSky aircraft, adsb.lol military, CelesTrak satellites (TLE text),
  *      Launch Library 2 launches and the Overpass proxy → HTTP 200,
  *   3. keyless search (`/api/geocode?q=Tokyo`) → 200 with a Tokyo result,
+ *      keyless encyclopedic search (`/api/wiki?q=Rotterdam`) → 200 Wikidata
+ *      rows with a coordinate near Rotterdam,
  *   4. keyless vessels (`/api/ais-live`) → 200 Digitraffic rows (Baltic Sea),
  *      `/api/ais-live/track` answers an honest empty sample list,
  *   5. keyed feeds stay honest without keys: `/api/firms` 200 `keyRequired`,
@@ -165,6 +167,31 @@ function buildChecks(baseUrl) {
           ok,
           detail: `status ${r.status}, provider ${r.json?.provider}, first ${JSON.stringify(first?.label ?? null)}`,
           measured: { provider: r.json?.provider ?? null, label: first?.label ?? null },
+        };
+      },
+    },
+    {
+      name: "api_wiki_keyless_search",
+      async run() {
+        // Keyless encyclopedic search: Wikidata entity + P625 coordinate
+        // (Wikipedia is the secondary source). Rotterdam is Q34370 at ~51.92,4.48.
+        const r = await request(baseUrl, "/api/wiki?q=Rotterdam", { timeoutMs: 45000 });
+        const rows = Array.isArray(r.json?.results) ? r.json.results : [];
+        const located = rows.find(
+          (row) => Number.isFinite(row?.lat) && Number.isFinite(row?.lon)
+            && Math.abs(row.lat - 51.9) <= 0.3 && Math.abs(row.lon - 4.48) <= 0.3,
+        );
+        const ok = r.status === 200 && rows.length >= 1 && !!located;
+        return {
+          ok,
+          detail: `status ${r.status}, provider ${r.json?.provider}, rows ${rows.length}, `
+            + `located ${located ? `${located.title} @ ${located.lat.toFixed(2)},${located.lon.toFixed(2)}` : "none"}`,
+          measured: {
+            provider: r.json?.provider ?? null,
+            rows: rows.length,
+            lat: located?.lat ?? null,
+            lon: located?.lon ?? null,
+          },
         };
       },
     },
