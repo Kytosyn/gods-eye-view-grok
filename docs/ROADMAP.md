@@ -310,19 +310,23 @@ What shipped:
   8. `unknown group with a plain 403 and no snapshot → 502 and no upstream retry during the backoff`
   9. `invalid group names return 400 and never fetch upstream`
 
-Verified (1 Jan 2027, branch `bot/t_fe0ce3de`, built function `:8090` from this
-branch with `VERCEL=1` and a clean `GEV_CACHE_DIR`):
+Verified (1 Jan 2027, branch `bot/t_fe0ce3de`; merged `origin/main` `585216a`
+— PRs #6/#7/#18 — into the branch as `6718217`, one conflict in
+`gev/vite.config.js` resolved by keeping both the wiki-proxy and CelesTrak
+imports, and re-verified on the merged tree):
 
 | Check | Result |
 |---|---|
-| live upstream from CT100, before the build | `stations`…`geo` 200; `starlink` 403 "GP data has not updated since your last successful download of GROUP=starlink at 2026-12-31 23:46:47 UTC"; `active` 403 |
-| built function `GET /api/celestrak/stations` (empty cache) | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs / 1848 bytes; second request `x-tle-cache: HIT` |
+| live upstream from CT100 | `stations`…`geo` 200; `starlink` / `active` 403 "GP data has not updated since your last successful download…" (per-IP 2 h throttle) |
+| built function `:8090`, clean `GEV_CACHE_DIR`, `GET /api/celestrak/stations` | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs / 1848 bytes; second request `x-tle-cache: HIT`; `visual`, `gps-ops`, `glo-ops`, `galileo`, `geo` likewise 200 `MISS` with the same `cache-control` |
 | built function `GET /api/celestrak/starlink` (real 403 throttle) | 502, `x-tle-cache: NONE`, `cache-control: no-store`, body `celestrak upstream throttled and no cache or bundled snapshot available for group "starlink"` — dense group not bundled, documented 502 |
 | built function `GET /api/celestrak/active` (real 403 throttle) | 502, `x-tle-cache: NONE`, body `…for group "active"` — not bundled, documented 502 |
-| `npm test` (build present) | **pass — 312 tests, 308 pass, 0 fail, 4 skipped** (193 scripts, 64 gev, 55 ts); before this card on the same branch: 299 tests, 295 pass, 0 fail, 4 skipped (card baseline on `394c73c`: 301 / 299 / 2 skipped); +13 tests (9 `celestrakProxy.test.mjs`, 4 `tleFallback.test.mjs`) |
-| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 14/14) |
-| `npm run test:api -- --url http://127.0.0.1:8090` | **14/14 pass** (built function; `api_celestrak_satellites` 200, 11 TLE lines) |
-| `npm run test:browser -- --url http://127.0.0.1:8090` | **18/18 pass** (this branch stacks PR #8's 18-check globe-smoke — the 13-check suite is superseded by #8): satellites layer renders, 0 console errors, 0 page errors, 0 grok requests (1273 requests) |
+| `BUNDLED-FALLBACK` 200 + `x-tle-snapshot` | covered by the in-process tests below (stubbed 403 + empty cache); during the live run CelesTrak throttled only the two unbundled groups and answered 200 for the six bundled ones, so the built function exercised `MISS`/`HIT` + the honest 502 |
+| `npm test` (build present, post-merge) | **pass — 355 tests, 351 pass, 0 fail, 4 skipped** (scripts 201 / 197 pass / 4 skipped; gev 99 pass; ts 55 pass); before this card on the pre-merge branch: 299 tests, 295 pass, 0 fail, 4 skipped (card baseline on `394c73c`: 301 / 299 / 2 skipped); this card adds 13 tests (9 `celestrakProxy.test.mjs`, 4 `tleFallback.test.mjs`), the rest of the increase comes from merged main (wiki #7, Cesium #18, …) |
+| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 18/18) |
+| `npm run test:api -- --url http://127.0.0.1:8080` (dev) | **15/15 pass** (`api_celestrak_satellites` 200, 11 TLE lines; `cesium_static_assets` immutable header from the Vite middleware) |
+| `npm run test:api -- --url http://127.0.0.1:8090` (built srvx) | 14/15 — only `cesium_static_assets` fails because `srvx --static` does not apply `.vercel/output/config.json` header routes (known; dev and Vercel pass) |
+| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **18/18 pass** (this branch stacks PR #8's 18-check globe-smoke — the 13-check suite is superseded by #8): satellites layer renders, 0 console errors, 0 page errors, 0 grok requests (1006 requests) |
 
 ### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.
