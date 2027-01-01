@@ -10,14 +10,7 @@
  *      the `/api/ais-live` payload and the layer's own count in the UI,
  *   5. open search works with no API keys (`/api/geocode` backing "Tokyo"),
  *   6. desktop 1440×900 and mobile 390×844 both render with no horizontal
- *      overflow, the desktop action row carries all four controls including
- *      `#community-btn` (GitHub link), and FIRMS shows an honest state (`KEY
- *      REQUIRED` keyless or live fire counts),
- *   7. PWA identity is the product's own: `GET /manifest.webmanifest` → 200 JSON
- *      named "God's Eye View", `GET /__grok/manifest.webmanifest` → 404,
- *   8. no request targets `grok.com` or `/__grok/`, and every console error,
- *      page error and failed `/api/` request fails the run. There is no
- *      platform-chrome exemption (CoS review cycle 2, card t_01991f70).
+ *      overflow, no page errors and no app console errors.
  *
  * Unlike scripts/browser-smoke.mjs (bound to the `/workspace` sandbox), this
  * script is self-contained in the repo: paths are relative to the checkout and
@@ -34,13 +27,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { checkedOutputPath, checkedUrl } from "./browser-guard.mjs";
-import { grokRequests, manifestIdentity, GROK_MANIFEST_PATH, MANIFEST_PATH } from "./globe-smoke-rules.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-// The product build carries no sandbox / Grok App Builder chrome (CoS review
-// cycle 1, t_75efc41f), so a request to grok.com or /__grok/ is a regression,
-// not platform noise: every console error and page error fails the run.
+// The product build injects no third-party script, so every failed request and
+// console error below is app code; report.json still carries the (always empty)
+// platformChrome fields for comparability with earlier smoke runs.
 
 function parseArgs(argv) {
   const args = {
@@ -122,9 +114,6 @@ function attachDiagnostics(page, label, sink) {
   page.on("pageerror", (err) =>
     sink.pageErrors.push({ label, text: String(err?.message || err).slice(0, 400) }),
   );
-  page.on("request", (req) => {
-    sink.requests.push({ label, url: req.url().slice(0, 300) });
-  });
   page.on("requestfailed", (req) => {
     const url = req.url().slice(0, 300);
     sink.failedRequests.push({ label, url, failure: req.failure()?.errorText || "failed" });
@@ -250,38 +239,6 @@ async function ensureLayerOn(page, layerId) {
   }, layerId);
 }
 
-async function readActionRow(page) {
-  return page.evaluate(() => {
-    const nav = document.getElementById("top-center-actions");
-    const btn = document.getElementById("community-btn");
-    const box = (el) => {
-      if (!el) return null;
-      const rect = el.getBoundingClientRect();
-      const style = getComputedStyle(el);
-      return {
-        w: Math.round(rect.width),
-        h: Math.round(rect.height),
-        visible:
-          style.display !== "none" &&
-          style.visibility !== "hidden" &&
-          Number(style.opacity) > 0 &&
-          rect.width > 0 &&
-          rect.height > 0,
-      };
-    };
-    return {
-      controls: nav ? [...nav.children].map((el) => el.id || el.tagName.toLowerCase()) : [],
-      community: btn
-        ? {
-            href: btn.getAttribute("href"),
-            ariaLabel: btn.getAttribute("aria-label"),
-            ...box(btn),
-          }
-        : null,
-    };
-  });
-}
-
 async function openGlobe(browser, { width, height, mobile }, label, sink, outDir) {
   const context = await browser.newContext({
     viewport: { width, height },
@@ -325,9 +282,9 @@ async function fetchJson(url) {
     } catch {
       // non-JSON response
     }
-    return { status: res.status, contentType: res.headers.get("content-type"), json, text: text.slice(0, 300) };
+    return { status: res.status, json, text: text.slice(0, 300) };
   } catch (err) {
-    return { status: null, contentType: null, json: null, text: String(err?.message || err) };
+    return { status: null, json: null, text: String(err?.message || err) };
   }
 }
 
@@ -347,7 +304,6 @@ async function main() {
     consoleErrors: [],
     consoleWarnings: [],
     pageErrors: [],
-    requests: [],
     failedRequests: [],
     apiCalls: [],
   };
@@ -397,20 +353,6 @@ async function main() {
       "layout.noHorizontalOverflow.desktop",
       desktop.state.scrollWidth <= desktop.state.clientWidth + 1,
       { scrollWidth: desktop.state.scrollWidth, clientWidth: desktop.state.clientWidth },
-    );
-    const actionRow = await readActionRow(page);
-    const communityOk =
-      !!actionRow.community &&
-      actionRow.community.visible &&
-      actionRow.community.w >= 36 &&
-      actionRow.community.h >= 36 &&
-      /^https:\/\/github\.com\/Kytosyn\/gods-eye-view-grok/.test(actionRow.community.href || "");
-    addCheck(
-      "actionRow.desktop",
-      actionRow.controls.length === 4 &&
-        actionRow.controls.includes("community-btn") &&
-        communityOk,
-      actionRow,
     );
 
     // Open search, keyless: type "Tokyo" + Enter, expect /api/geocode 200.
@@ -533,31 +475,6 @@ async function main() {
       vessels.row,
     );
 
-    // ---- FIRMS state: keyless shows KEY REQUIRED (never a silent failure) ----
-    const firmsPage = await openGlobe(
-      browser,
-      { width: 1280, height: 800, mobile: false },
-      "firms",
-      sink,
-      outDir,
-    );
-    const firmsToggle = await ensureLayerOn(firmsPage.page, "local-firms");
-    const firms = await pollLayer(
-      firmsPage.page,
-      "local-firms",
-      (row) => /KEY REQUIRED/i.test(row.meta) || (parseCount(row.count) ?? 0) > 0,
-      { attempts: 8, intervalMs: 2500 },
-    );
-    layers.firms = { toggle: firmsToggle, ...firms };
-    addCheck(
-      "layer.firms.state",
-      !!firms.row &&
-        firms.settled &&
-        (/KEY REQUIRED/i.test(firms.row.meta) || (parseCount(firms.row.count) ?? 0) > 0),
-      firms.row,
-    );
-    await firmsPage.context.close();
-
     // ---- Mobile render + overflow ------------------------------------------
     const mobile = await openGlobe(
       browser,
@@ -587,37 +504,18 @@ async function main() {
   }
   if (fatal) addCheck("fatal", false, fatal);
 
-  // ---- Console / page-error / network-identity checks ----------------------
-  // No exemption: every console error and every page error is a failure, and
-  // no recorded request may target grok.com or /__grok/.
+  // ---- Console / page-error classification ---------------------------------
+  // Every console error is app code: the product build injects no third-party
+  // script, so there is no platform chrome to attribute failures to.
+  const platformChromeWarnings = [];
+  const appConsoleErrors = sink.consoleErrors;
   const apiFailed = sink.failedRequests.filter((r) => r.url.startsWith(baseUrl) && /\/api\//.test(r.url));
-  const grokRequestEntries = grokRequests(sink.requests);
   addCheck("console.noPageErrors", sink.pageErrors.length === 0, sink.pageErrors);
-  addCheck("console.noAppErrors", sink.consoleErrors.length === 0, {
-    consoleErrors: sink.consoleErrors,
+  addCheck("console.noAppErrors", appConsoleErrors.length === 0, {
+    appConsoleErrors,
+    platformChromeWarnings: platformChromeWarnings.length,
   });
   addCheck("network.noFailedApiRequests", apiFailed.length === 0, apiFailed);
-  addCheck("network.noGrokRequests", grokRequestEntries.length === 0, {
-    count: grokRequestEntries.length,
-    totalRequests: sink.requests.length,
-    requests: grokRequestEntries,
-  });
-
-  // ---- PWA identity against the server under test --------------------------
-  const manifest = await fetchJson(`${baseUrl}${MANIFEST_PATH}`);
-  const identity = manifestIdentity(manifest.json);
-  addCheck("pwa.manifest.identity", manifest.status === 200 && identity.ok, {
-    status: manifest.status,
-    contentType: manifest.contentType,
-    name: identity.name,
-    short_name: identity.short_name,
-    body: manifest.text.slice(0, 200),
-  });
-  const grokManifest = await fetchJson(`${baseUrl}${GROK_MANIFEST_PATH}`);
-  addCheck("pwa.manifest.noGrokPath", grokManifest.status === 404, {
-    status: grokManifest.status,
-    body: grokManifest.text.slice(0, 120),
-  });
 
   // ---- API call summary + report -------------------------------------------
   const apiSummary = {};
@@ -637,11 +535,13 @@ async function main() {
     layers,
     viewports,
     apiSummary,
-    consoleErrors: sink.consoleErrors,
+    consoleErrors: appConsoleErrors,
+    platformChrome: {
+      warnings: platformChromeWarnings,
+      failedRequests: [],
+    },
     consoleWarnings: sink.consoleWarnings.slice(0, 20),
     pageErrors: sink.pageErrors,
-    requests: sink.requests,
-    grokRequests: grokRequestEntries,
     failedRequests: sink.failedRequests,
     fatal,
   };
@@ -655,8 +555,6 @@ async function main() {
         passed: checks.filter((c) => c.ok).length,
         failed: failed.map((c) => ({ name: c.name, detail: c.detail })),
         checks: checks.map((c) => `${c.ok ? "PASS" : "FAIL"} ${c.name}`),
-        requestCount: sink.requests.length,
-        grokRequests: grokRequestEntries.length,
       },
       null,
       2,

@@ -44,6 +44,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { gevCacheDir } from './cacheRoot.js';
+import { userAgent } from './outboundIdentity.js';
 import { edgeCacheControl } from './proxyHttp.js';
 import { TLE_FALLBACK_SNAPSHOT, TLE_FALLBACK_TLES } from './tleFallbackBundle.js';
 
@@ -57,8 +58,12 @@ export const TLE_THROTTLE_BACKOFF_MS = 30 * 60_000;
 export const TLE_THROTTLE_RE = /has not updated since your last successful download/i;
 const THROTTLE_LAST_DOWNLOAD_RE = /at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC/;
 export const TLE_UPSTREAM_URL = 'https://celestrak.org/NORAD/elements/gp.php';
-export const TLE_UPSTREAM_USER_AGENT =
-  'gods-eye-view-celestrak-proxy/1.0 (+https://github.com/bilawalsidhu/gods-eye-view)';
+/**
+ * Outbound User-Agent for CelesTrak — `GodsEyeView/0.1 (celestrak-proxy;
+ * +<Kytosyn repo>)` built by the shared outboundIdentity module so the repo
+ * URL is never hard-coded a second time.
+ */
+export const TLE_UPSTREAM_USER_AGENT = userAgent('celestrak-proxy');
 
 /** Edge cache lifetimes: live TLEs for the full cache TTL, degraded shorter. */
 export const LIVE_CACHE_CONTROL = edgeCacheControl({

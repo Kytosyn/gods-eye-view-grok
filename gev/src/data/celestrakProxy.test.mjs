@@ -16,6 +16,7 @@ import {
   TLE_TTL_MS,
 } from './celestrakProxy.js';
 import { TLE_FALLBACK_SNAPSHOT, TLE_FALLBACK_TLES } from './tleFallbackBundle.js';
+import { userAgent } from './outboundIdentity.js';
 
 const FIXTURE_TLE = [
   'ISS (ZARYA)',
@@ -121,7 +122,15 @@ test('normal refresh: 200 MISS with Cache-Control s-maxage, then HIT with no sec
     assert.equal(miss.text, FIXTURE_TLE);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].group, 'stations');
-    assert.match(calls[0].userAgent, /gods-eye-view-celestrak-proxy/);
+    assert.equal(
+      calls[0].userAgent,
+      userAgent('celestrak-proxy'),
+      'CelesTrak requests carry the shared Kytosyn outbound User-Agent',
+    );
+    assert.match(
+      calls[0].userAgent,
+      /^GodsEyeView\/0\.1 \(celestrak-proxy; \+https:\/\/github\.com\/Kytosyn\/gods-eye-view-grok\)$/,
+    );
 
     const hit = await h.request('/api/celestrak/stations');
     assert.equal(hit.status, 200);

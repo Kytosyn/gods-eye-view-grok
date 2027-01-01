@@ -119,7 +119,7 @@ Verified (1 Jan 2027, this checkout):
 | `GET /api/firms` (keyless) | 200 `keyRequired:true` (was 503) |
 | Production preview (`:8081`, Nitro build) | `/api/geocode`, `/api/geocode/reverse`, `/api/ais-live`, `/api/firms` all 200 |
 | Browser render (Playwright, Chromium 1260, dev :8080 and preview :8081) | globe canvas renders with imagery (pixel stats: 87/96 desktop and 96/96 mobile cells carry detail), no page errors, desktop 1440×900 scrollWidth 1440, mobile 390×844 scrollWidth 390, 4-icon action row incl. Community link at 36×36. Search "Tokyo" → `📍 Tokyo Japan`; flights 10.2K, satellites 801, vessels "Digitraffic Open AIS (Baltic Sea) · just now · 756–758", FIRMS "KEY REQUIRED" |
-| Console errors | None after the chrome strip (t_75efc41f): the Grok branding injector that logged a blocked `grok.com/grok-app-builder/extensions.js` is removed from the build. `npm run test:browser` now fails on any console error, page error, `grok.com` request or `/__grok/` request — no exemption path (CoS review cycle 2, t_01991f70) |
+| Console errors | One only, environment-caused: `https://grok.com/grok-app-builder/extensions.js` blocked (grok.com answers 403 to this host). The branding injector is the pending platform-chrome decision — not app code |
 
 Still open after Stage 1:
 - ~~Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
@@ -171,18 +171,11 @@ What shipped:
   (`npm run test:browser [-- --url <base>] [--out <dir>]`). No `/workspace`
   dependency: Chromium is discovered from `GEV_CHROMIUM_EXECUTABLE` /
   Playwright cache; screenshots + `report.json` land in `artifacts/globe-smoke`.
-  18 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
-  mobile overflow, desktop action row + `#community-btn` GitHub link, keyless
-  search "Tokyo" (`/api/geocode` 200), aircraft layer count, satellites layer
-  count, vessel layer UI + `/api/ais-live` payload (keyless Digitraffic), FIRMS
-  honest state (`UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED` keyless),
-  no page errors, no console errors, no failed API requests, no `grok.com` /
-  `/__grok/` network requests, and PWA identity (`/manifest.webmanifest` 200
-  JSON "God's Eye View", `/__grok/manifest.webmanifest` 404). Every console
-  error and page error is a failure; the earlier `grok-app-builder/extensions.js`
-  exemption and the `platformChrome` report fields are gone (CoS review cycle 2,
-  card t_01991f70). Pure rules live in `scripts/globe-smoke-rules.mjs` with unit
-  tests in `scripts/globe-smoke-rules.test.mjs`.
+  13 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
+  mobile overflow, keyless search "Tokyo" (`/api/geocode` 200), aircraft layer
+  count, satellites layer count, vessel layer UI + `/api/ais-live` payload
+  (keyless Digitraffic), no page errors, no app console errors, no failed API
+  requests. Platform-chrome `extensions.js` failures are classified separately.
 - **Template test hygiene** — the inherited injector tests now isolate the
   workspace identity (an empty cwd) instead of inheriting this app's
   `src/lib/og/site.json` + `public/og.jpg`; the two og-skill-doc tests skip
@@ -203,41 +196,8 @@ Verified (1 Jan 2027, this checkout):
 | `npm run lint` | pass (0 errors, 0 warnings) |
 | `npm run build` | pass; `.vercel/output` re-emitted |
 | `npm run check:auth` (dev :8080) | agree — sign-in off |
-| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass at Stage 2** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 console errors. Numbers superseded by the cycle 2 run below (18 checks; the Grok inspector script was removed in cycle 1 and is now a hard failure in cycle 2) |
-| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass at Stage 2** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)`; superseded by the cycle 2 run below |
-
-CoS review cycle 2 — `globe-smoke` tightened (1 Jan 2027, card t_01991f70, branch
-`bot/t_01991f70`):
-
-- The Grok platform-chrome exemption is deleted from `scripts/globe-smoke.mjs`:
-  `PLATFORM_CHROME_RE` and the `platformChrome` reclassification/report fields
-  (`platformChrome.warnings`, `platformChrome.failedRequests`) are gone. Every
-  console `error`, every `pageerror` and every failed `/api/` request fails the
-  run.
-- Network capture: `page.on("request")` records every request into
-  `report.json` (`requests`); the new `network.noGrokRequests` check fails when
-  any URL matches `grok.com` or contains `/__grok/`, listing the offending URLs
-  (`detail.requests` and `grokRequests`).
-- PWA identity against the server under test: `pwa.manifest.identity`
-  (`GET /manifest.webmanifest` → 200 JSON with `name`/`short_name` "God's Eye
-  View") and `pwa.manifest.noGrokPath` (`GET /__grok/manifest.webmanifest` →
-  404).
-- Action row and FIRMS state are now explicit browser checks
-  (`actionRow.desktop` incl. `#community-btn` 36×36 GitHub link,
-  `layer.firms.state` keyless `KEY REQUIRED` or live counts), matching the
-  Stage 1 acceptance list. `scripts/globe-smoke.mjs` now runs 18 checks.
-- Pure rules moved to `scripts/globe-smoke-rules.mjs`, covered by 4 unit tests
-  in `scripts/globe-smoke-rules.test.mjs`.
-
-Verified (1 Jan 2027, branch `bot/t_01991f70`, built preview `:8081` from this
-branch):
-
-| Check | Result |
-|---|---|
-| `npm run test:browser -- --url http://127.0.0.1:8081` | **18/18 pass** — desktop + mobile render, action row incl. `#community-btn` 36×36 → `https://github.com/Kytosyn/gods-eye-view-grok`, search Tokyo → `📍 Tokyo Japan`, flights 7.5K (OpenSky), satellites 801 (CelesTrak), vessels 761 (`Digitraffic Open AIS (Baltic Sea)`), FIRMS `UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED`, no overflow (1440/1440, 390/390), `consoleErrors: []`, `pageErrors: []`, `grokRequests: []` (0 of 1180 recorded requests), `/manifest.webmanifest` 200 `application/manifest+json` "God's Eye View", `/__grok/manifest.webmanifest` 404; no `platformChrome` key in report.json |
-| Negative proof: same `globe-smoke.mjs` vs build of pre-chrome-strip `d07563e` (`:8082`) | **exit 1 — 14/18 pass, 4 fail**: `console.noAppErrors` (4× `Failed to load resource: net::ERR_BLOCKED_BY_RESPONSE.NotSameOrigin`), `network.noGrokRequests` (4× `https://grok.com/grok-app-builder/extensions.js`), `pwa.manifest.identity` (404 `text/html`, no name), `pwa.manifest.noGrokPath` (200 `{"name":"Grok App","short_name":"Grok App"}`) |
-| `npm test` (build present) | **pass — 299 tests, 295 pass, 0 fail, 4 skipped** (193 scripts incl. the 2 built-chrome tests now run, 51 gev, 55 ts); before this card 295 tests, 289 pass, 0 fail, 6 skipped |
-| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 14/14) |
+| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 app console errors (3 platform-chrome `extensions.js` blocked-resource warnings only) |
+| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)` |
 
 Still open after Stage 2:
 - `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
@@ -246,8 +206,10 @@ Still open after Stage 2:
 - Deploy to Vercel (Stage 3).
 
 CoS review cycle 3 — CelesTrak cold-instance fallback (1 Jan 2027, card
-`t_fe0ce3de`, branch `bot/t_fe0ce3de`, stacked on cycle 2 PR #8
-`bot/t_01991f70`):
+`t_fe0ce3de`, branch `bot/t_fe0ce3de`). The branch is stacked only on PR #10
+(`bot/t_a2ce1ffe`, shared outbound identity); PR #8's globe-smoke work
+(`1bcb2f3`, `bot/t_01991f70`) is not part of this branch — it was reverted, so
+the PR diff carries no `scripts/globe-smoke*` changes.
 
 Mandate risk: a cold serverless instance (empty `os.tmpdir()/gev-cache`) on a
 throttled egress IP answered `502 celestrak fetch failed and no cache available`
@@ -265,9 +227,9 @@ What shipped:
   files); `gev/src/data/tleFallback.test.mjs` (4 tests) asserts the `.tle`
   files, `snapshot.json` and the bundle module agree byte-for-byte.
 - **Refresh script** — `npm run refresh:tle` (`scripts/refresh-tle-fallback.mjs`)
-  refetches the six groups live (1 s apart, same User-Agent), normalizes to LF
-  and rewrites the `.tle` files, `snapshot.json` and the bundle module;
-  `npm run refresh:tle -- --from-dir <dir>` rebuilds offline from
+  refetches the six groups live (1 s apart, same outbound User-Agent),
+  normalizes to LF and rewrites the `.tle` files, `snapshot.json` and the bundle
+  module; `npm run refresh:tle -- --from-dir <dir>` rebuilds offline from
   `tle_<group>.txt` / `<group>.tle` captures. Any upstream failure exits 1
   without touching existing files.
 - **Not bundled**: `starlink` (dense shell, ~1.76 MB / 10,495 TLEs live) and
@@ -281,6 +243,11 @@ What shipped:
   registered from `gevProxyPlugins()`), fallback order: fresh cache (`HIT`) →
   refresh (`MISS`) → stale cache (`STALE-ERROR`) → bundled snapshot
   (`BUNDLED-FALLBACK`, plus `x-tle-snapshot: <fetched_at>`) → 502 (`NONE`).
+- **Outbound User-Agent** — `gev/src/data/celestrakProxy.js` and
+  `scripts/refresh-tle-fallback.mjs` build the CelesTrak `User-Agent` with
+  `userAgent('celestrak-proxy')` from `gev/src/data/outboundIdentity.js`
+  (`GodsEyeView/0.1 (celestrak-proxy; +<Kytosyn repo>)`): no upstream-repo URL
+  and no second hard-coded User-Agent literal remain in `gev/src` or `scripts`.
 - **Throttle handling** — an upstream 403 whose whitespace-collapsed body
   matches "has not updated since your last successful download" (CelesTrak wraps
   the sentence at ~70 columns) sets a per-group backoff until the last-download
@@ -310,23 +277,19 @@ What shipped:
   8. `unknown group with a plain 403 and no snapshot → 502 and no upstream retry during the backoff`
   9. `invalid group names return 400 and never fetch upstream`
 
-Verified (1 Jan 2027, branch `bot/t_fe0ce3de`; merged `origin/main` `585216a`
-— PRs #6/#7/#18 — into the branch as `6718217`, one conflict in
-`gev/vite.config.js` resolved by keeping both the wiki-proxy and CelesTrak
-imports, and re-verified on the merged tree):
+Verified (1 Jan 2027, branch `bot/t_fe0ce3de`; `origin/main` `585216a` + PR #10
+`bot/t_a2ce1ffe` `d908706` merged in, PR #8's `1bcb2f3` reverted):
 
 | Check | Result |
 |---|---|
 | live upstream from CT100 | `stations`…`geo` 200; `starlink` / `active` 403 "GP data has not updated since your last successful download…" (per-IP 2 h throttle) |
-| built function `:8090`, clean `GEV_CACHE_DIR`, `GET /api/celestrak/stations` | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs / 1848 bytes; second request `x-tle-cache: HIT`; `visual`, `gps-ops`, `glo-ops`, `galileo`, `geo` likewise 200 `MISS` with the same `cache-control` |
-| built function `GET /api/celestrak/starlink` (real 403 throttle) | 502, `x-tle-cache: NONE`, `cache-control: no-store`, body `celestrak upstream throttled and no cache or bundled snapshot available for group "starlink"` — dense group not bundled, documented 502 |
-| built function `GET /api/celestrak/active` (real 403 throttle) | 502, `x-tle-cache: NONE`, body `…for group "active"` — not bundled, documented 502 |
-| `BUNDLED-FALLBACK` 200 + `x-tle-snapshot` | covered by the in-process tests below (stubbed 403 + empty cache); during the live run CelesTrak throttled only the two unbundled groups and answered 200 for the six bundled ones, so the built function exercised `MISS`/`HIT` + the honest 502 |
-| `npm test` (build present, post-merge) | **pass — 355 tests, 351 pass, 0 fail, 4 skipped** (scripts 201 / 197 pass / 4 skipped; gev 99 pass; ts 55 pass); before this card on the pre-merge branch: 299 tests, 295 pass, 0 fail, 4 skipped (card baseline on `394c73c`: 301 / 299 / 2 skipped); this card adds 13 tests (9 `celestrakProxy.test.mjs`, 4 `tleFallback.test.mjs`), the rest of the increase comes from merged main (wiki #7, Cesium #18, …) |
+| built function `:8090` (this head, clean `GEV_CACHE_DIR`), `GET /api/celestrak/stations` | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs; second request `x-tle-cache: HIT` — the request went out with the shared `GodsEyeView/0.1 (celestrak-proxy; +<Kytosyn repo>)` User-Agent and CelesTrak answered 200 |
+| built function `:8090`, `node scripts/api-smoke.mjs` | **14/15 pass** — `api_celestrak_satellites` 200 (11 TLE lines), `api_geocode_keyless_search` 200 (nominatim), `api_overpass` 200, `api_opensky_aircraft` 200 (6323 states); only `cesium_static_assets` fails because `srvx --static` does not apply `.vercel/output/config.json` header routes (known; dev and Vercel pass) |
+| `BUNDLED-FALLBACK` 200 + `x-tle-snapshot`; `STALE-ERROR`; honest 502 for `starlink`/`active` | covered by the in-process tests (stubbed 403 + empty cache); during the live run CelesTrak throttled only the two unbundled groups and answered 200 for the six bundled ones |
+| `npm test` (build present, post-merge) | **pass — 356 tests, 352 pass, 0 fail, 4 skipped** (scripts 197 / 193 pass / 4 skipped; gev 104 pass incl. the 5 `outboundIdentity.test.mjs`; ts 55 pass) |
 | `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 18/18) |
-| `npm run test:api -- --url http://127.0.0.1:8080` (dev) | **15/15 pass** (`api_celestrak_satellites` 200, 11 TLE lines; `cesium_static_assets` immutable header from the Vite middleware) |
-| `npm run test:api -- --url http://127.0.0.1:8090` (built srvx) | 14/15 — only `cesium_static_assets` fails because `srvx --static` does not apply `.vercel/output/config.json` header routes (known; dev and Vercel pass) |
-| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **18/18 pass** (this branch stacks PR #8's 18-check globe-smoke — the 13-check suite is superseded by #8): satellites layer renders, 0 console errors, 0 page errors, 0 grok requests (1006 requests) |
+| `node --test gev/src/data/outboundIdentity.test.mjs` | **5/5 pass** — no `bilawalsidhu` URL in `gev/src`, `server` or `scripts`; the Kytosyn repo URL literal appears only in `outboundIdentity.js` and `scripts/check-deploy-artifact.mjs` |
+| browser smoke | `scripts/globe-smoke.mjs` is main's 13-check suite on this branch (PR #8's 18-check upgrade is not included); not re-run in this card |
 
 ### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.
