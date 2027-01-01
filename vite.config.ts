@@ -250,6 +250,16 @@ export default defineConfig(({ command, isPreview, mode }) => {
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Vercel's default function wall is 10 s; the keyless /api/opensky
+            // proxy bounds its own upstreams to 4.5 s + 3 s, and Overpass can
+            // legitimately take 15–25 s on a cold mirror. 30 s gives both room
+            // (written to .vc-config.json maxDuration; still keyless, no paid
+            // plan features used).
+            vercel: {
+              functions: {
+                maxDuration: 30,
+              },
+            },
           }),
         ]
       : []),

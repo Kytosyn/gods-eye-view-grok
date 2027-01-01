@@ -19,11 +19,13 @@
  *
  * Usage:
  *   node scripts/api-smoke.mjs [--url http://127.0.0.1:8080] [--out artifacts/api-smoke]
- * Exit code 0 = all checks pass, 1 = at least one failed. Writes report.json.
+ * Exit code 0 = no opaque failure (a labelled upstream outage prints DEGRADED
+ * and is counted separately), 1 = at least one FAIL. Writes report.json.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { classifyOpenSkyAircraft, summarizeSmokeResults } from "./api-smoke-rules.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_URL = "http://127.0.0.1:8080";
@@ -66,7 +68,7 @@ async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs
       // leave json null — the check reports the parse failure
     }
   }
-  return { status: res.status, contentType, text, json, ms: Date.now() - started };
+  return { status: res.status, contentType, text, json, ms: Date.now() - started, headers: Object.fromEntries(res.headers.entries()) };
 }
 
 /** Each check returns { ok, detail, measured? }. */
@@ -99,9 +101,14 @@ function buildChecks(baseUrl) {
     {
       name: "api_opensky_aircraft",
       async run() {
-        const r = await request(baseUrl, "/api/opensky");
-        const states = Array.isArray(r.json?.states) ? r.json.states.length : null;
-        return { ok: r.status === 200 && states !== null, detail: `status ${r.status}, states ${states}`, measured: { states } };
+        // Send a view anchor exactly like the browser does (flights.js
+        // _flightApiUrl). If OpenSky stalls from this egress, the proxy answers
+        // with the labelled 250 nm adsb.lol regional snapshot (200,
+        // X-Flight-Source: adsb.lol) or an explicitly labelled degraded 503
+        // {degraded:true} + Retry-After — both reported by state, not as an
+        // opaque error.
+        const r = await request(baseUrl, "/api/opensky?lat=52.5200&lon=13.4050");
+        return classifyOpenSkyAircraft(r);
       },
     },
     {
@@ -279,21 +286,23 @@ async function main() {
   for (const check of checks) {
     try {
       const outcome = await check.run();
-      results.push({ name: check.name, ...outcome });
-      console.log(`[api-smoke] ${outcome.ok ? "PASS" : "FAIL"} ${check.name} — ${outcome.detail}`);
+      const state = outcome.state || (outcome.ok ? "live" : "error");
+      results.push({ name: check.name, state, ...outcome });
+      const label = outcome.ok ? "PASS" : (state === "upstream-unavailable" ? "DEGRADED" : "FAIL");
+      console.log(`[api-smoke] ${label} ${check.name} — ${outcome.detail}`);
     } catch (err) {
       const detail = String(err?.message || err).slice(0, 300);
-      results.push({ name: check.name, ok: false, detail });
+      results.push({ name: check.name, state: "error", ok: false, detail });
       console.log(`[api-smoke] FAIL ${check.name} — ${detail}`);
     }
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
+  const { passed, degraded, failed } = summarizeSmokeResults(results);
   const report = {
     baseUrl,
     checkedAt: new Date().toISOString(),
     passed,
+    degraded,
     failed,
     total: results.length,
     results,
@@ -301,7 +310,11 @@ async function main() {
   mkdirSync(args.out, { recursive: true });
   const reportPath = join(args.out, "report.json");
   writeFileSync(reportPath, JSON.stringify(report, null, 2));
-  console.log(`[api-smoke] ${passed}/${results.length} passed${failed ? `, ${failed} failed` : ""} — report ${reportPath}`);
+  if (degraded) {
+    const names = results.filter((r) => !r.ok && r.state === "upstream-unavailable").map((r) => r.name);
+    console.log(`[api-smoke] DEGRADED: ${degraded} labelled upstream outage(s) — ${names.join(", ")} (reported state, not an app failure)`);
+  }
+  console.log(`[api-smoke] ${passed}/${results.length} passed${degraded ? `, ${degraded} degraded` : ""}${failed ? `, ${failed} failed` : ""} — report ${reportPath}`);
   process.exitCode = failed ? 1 : 0;
 }
 
