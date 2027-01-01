@@ -10,6 +10,7 @@ import {
   MAX_CARD_BYTES,
   OG_PENDING_MAX_AGE_MS,
   OG_PENDING_REL_PATH,
+  PLATFORM_MENTION_NEGATIVE_DETECTION_ALLOWLIST,
   computeBrandWarnings,
   findPlatformMentions,
   isPlatformMentionExempt,
@@ -417,6 +418,62 @@ test("the platform-mention scan flags source files and exempts docs/attribution"
   assert.equal(isPlatformMentionExempt("gev/LICENSE"), true);
   assert.equal(isPlatformMentionExempt("README.md"), true);
   assert.equal(isPlatformMentionExempt("src/lib/auth/server.ts"), false);
+});
+
+test("the platform-mention scan exempts only the negative-detection smoke files", () => {
+  // The three smoke scripts assert the *absence* of platform chrome, so their
+  // forbidden-target rules are allowed to name the retired host. The allowlist
+  // is an exact path list: any other file that mentions it still fails.
+  const productHost = ["grok", "com"].join(".");
+  assert.deepEqual([...PLATFORM_MENTION_NEGATIVE_DETECTION_ALLOWLIST].sort(), [
+    "scripts/globe-smoke-rules.mjs",
+    "scripts/globe-smoke-rules.test.mjs",
+    "scripts/globe-smoke.mjs",
+  ]);
+  for (const rel of PLATFORM_MENTION_NEGATIVE_DETECTION_ALLOWLIST) {
+    assert.equal(isPlatformMentionExempt(rel), true, rel);
+  }
+  for (const rel of [
+    "scripts/api-smoke.mjs",
+    "scripts/globe-smoke.mjs.bak",
+    "scripts/other-globe-smoke.mjs",
+    "src/globe-smoke.mjs",
+    "scripts/globe-smoke-rules.mjsx",
+  ]) {
+    assert.equal(isPlatformMentionExempt(rel), false, rel);
+  }
+
+  const root = mkdtempSync(join(tmpdir(), "brand-mentions-allow-"));
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  writeFileSync(
+    join(root, "scripts/globe-smoke-rules.mjs"),
+    `// negative rule: a request to https://${productHost}/ is a regression\n`,
+  );
+  writeFileSync(
+    join(root, "scripts/globe-smoke-rules.test.mjs"),
+    `assert.equal(isGrokRequestUrl("https://${productHost}/x"), true);\n`,
+  );
+  writeFileSync(
+    join(root, "scripts/unrelated.mjs"),
+    `const endpoint = "https://${productHost}/v1";\n`,
+  );
+  writeFileSync(
+    join(root, "scripts/other-globe-smoke.mjs"),
+    `const endpoint = "https://${productHost}/v1";\n`,
+  );
+
+  assert.deepEqual(findPlatformMentions(root), [
+    {
+      file: "scripts/other-globe-smoke.mjs",
+      line: 1,
+      text: `const endpoint = "https://${productHost}/v1";`,
+    },
+    {
+      file: "scripts/unrelated.mjs",
+      line: 1,
+      text: `const endpoint = "https://${productHost}/v1";`,
+    },
+  ]);
 });
 
 test("the forbidden-mention pattern matches every retired token", () => {

@@ -225,10 +225,27 @@ const SCAN_BINARY_EXT =
   /\.(png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|wasm|zip|gz|pdf|mp3|mp4|webm|bin|glb)$/i;
 const SCAN_MAX_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Dev/CI smoke scripts that assert the *absence* of the removed platform
+ * chrome. Their negative-detection rules name the retired hostnames on purpose
+ * — a request to the platform host or its preview path is treated as a
+ * regression — as forbidden targets, never as a live dependency; none of them
+ * ships to the browser or the build output. The allowlist is an EXACT path
+ * list, so any other file (including a new script under scripts/) still fails
+ * the gate below. (No literal retired hostname appears in this file: it is
+ * scanned by the gate it configures.)
+ */
+export const PLATFORM_MENTION_NEGATIVE_DETECTION_ALLOWLIST = Object.freeze([
+  "scripts/globe-smoke.mjs",
+  "scripts/globe-smoke-rules.mjs",
+  "scripts/globe-smoke-rules.test.mjs",
+]);
+
 /** Docs and attribution files keep their history notes; source files do not. */
 export function isPlatformMentionExempt(relPath) {
   const rel = relPath.split(sep).join("/");
   if (rel.startsWith("docs/")) return true;
+  if (PLATFORM_MENTION_NEGATIVE_DETECTION_ALLOWLIST.includes(rel)) return true;
   const base = rel.slice(rel.lastIndexOf("/") + 1);
   return /^(README|LICENSE|LICENCE|COPYING|NOTICE|CHANGELOG|ROADMAP)(\.|$)/i.test(base);
 }
