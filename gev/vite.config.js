@@ -1369,12 +1369,23 @@ const OPENWATERS_RESUBSCRIBE_MIN_MS = 30_000;
  * holding one would starve others) and caches the snapshot briefly so follow-up
  * polls reuse it instead of opening another stream.
  */
-/** Hard cap on how long one serverless request waits for initial vessels. */
-const OPENWATERS_INITIAL_WAIT_MS = 4_000;
+/**
+ * Hard cap on how long one serverless request waits for initial vessels.
+ *
+ * Measured on the built function against the real Open Waters stream: connect
+ * ~0.4 s, first message ~0.5 s, settle 1.2 s → ~2 s per collection. The cap is
+ * sized to tolerate a slow Vercel egress handshake and still answer inside the
+ * client's 10 s fetch timeout (the Nitro function budget is 30 s).
+ */
+const OPENWATERS_INITIAL_WAIT_MS = 7_000;
 /** Once a first vessel message arrives, collect for at most this long. */
 const OPENWATERS_INITIAL_SETTLE_MS = 1_200;
 /** Enough vessels to answer without waiting out the settle window. */
 const OPENWATERS_INITIAL_TARGET_ROWS = 60;
+/** Minimum remaining wait budget that makes one retry after an early transport failure worthwhile. */
+const OPENWATERS_SERVERLESS_RETRY_MIN_MS = 1_500;
+/** Pause before re-opening the stream on that retry (lets the upstream release the terminated slot). */
+const OPENWATERS_SERVERLESS_RETRY_DELAY_MS = 250;
 /** How long a successful serverless snapshot is reused before re-collecting. */
 const OPENWATERS_SERVERLESS_CACHE_MS = 20_000;
 /** Cooldown before a failed serverless collection opens another stream. */
@@ -1424,6 +1435,13 @@ let _openWatersServerlessInFlight = null;
 let _openWatersServerlessBackoffUntil = 0;
 /** Last serverless collection failure: `{status, error}`. @type {{status: string, error: string|null}|null} */
 let _openWatersServerlessLastFailure = null;
+/**
+ * Rolling serverless collection outcome counters (diagnostics only). Logged
+ * with every collection so the miss rate and how each empty wait ended
+ * (`target` / `settle` / `deadline` / `status:<watchdog status>`) are visible
+ * in the function logs without reading client payloads.
+ */
+let _openWatersServerlessStats = createEmptyOpenWatersServerlessStats();
 /** @type {{key: string, region: Object, rows: Array<Object>, fetchedAt: number, truncated: boolean}|null} */
 let _pelyrCache = null;
 /** @type {{key: string, promise: Promise<Object>}|null} */
@@ -3263,6 +3281,7 @@ export function _resetAisLiveStateForTest() {
   _openWatersServerlessInFlight = null;
   _openWatersServerlessBackoffUntil = 0;
   _openWatersServerlessLastFailure = null;
+  _openWatersServerlessStats = createEmptyOpenWatersServerlessStats();
   _aisStreamVessels.clear();
   _aisStreamStatic.clear();
   _aisStreamTracks.clear();
@@ -5414,42 +5433,109 @@ function openWatersEntryFromFeed(base, feed, region) {
 const OPENWATERS_WAIT_ELIGIBLE = new Set(['idle', 'connecting', 'live', 'stale', 'open']);
 
 /**
+ * Watchdog statuses an empty collection may retry once on: the stream dropped
+ * for a transport reason / exhausted its ladder. Terminal credential or
+ * transport-absent states ('auth-failed', 'missing-key', 'unsupported') are
+ * deliberately absent — retrying those only hammers the upstream.
+ */
+const OPENWATERS_RETRY_ELIGIBLE_ENDINGS = new Set(['status:reconnecting', 'status:down']);
+
+function createEmptyOpenWatersServerlessStats() {
+  return {
+    collections: 0,
+    live: 0,
+    empty: 0,
+    retried: 0,
+    recovered: 0,
+    emptyByEndedBy: {},
+  };
+}
+
+/**
  * Wait a bounded time for the newly-opened Open Waters stream to deliver its
  * first vessel messages.
  *
  * Returns early when enough vessels are cached, shortly after the first
  * message arrives (so a sparse region does not stall the request), or as soon
  * as the watchdog reports a terminal state (auth failure, retry backoff, no
- * transport) — there is nothing left to wait for then.
+ * transport) — there is nothing left to wait for then. The returned `endedBy`
+ * says which condition ended the wait so a miss is diagnosable.
  */
-async function waitForOpenWatersInitialRows({ deadlineMs, settleMs, targetRows, pollMs }) {
+async function waitForOpenWatersInitialRows({ deadlineMs, settleMs, targetRows, pollMs, startedAt = Date.now() }) {
   const terminalWaitStates = new Set(['auth-failed', 'down', 'unsupported', 'missing-key', 'reconnecting']);
   let rows = aisStreamRows(AISSTREAM_CACHE_MAX);
   let feed = aisStreamStatusSnapshot();
   let firstRowAt = 0;
+  let endedBy = null;
   // The socket may already have delivered frames while ensure() ran.
   if (rows.length > 0) firstRowAt = Date.now();
   while (true) {
-    if (rows.length >= targetRows) break;
-    if (firstRowAt && Date.now() - firstRowAt >= settleMs) break;
-    if (terminalWaitStates.has(feed.status) || !OPENWATERS_WAIT_ELIGIBLE.has(feed.status)) break;
-    if (Date.now() >= deadlineMs) break;
+    if (rows.length >= targetRows) { endedBy = 'target'; break; }
+    if (firstRowAt && Date.now() - firstRowAt >= settleMs) { endedBy = 'settle'; break; }
+    if (terminalWaitStates.has(feed.status) || !OPENWATERS_WAIT_ELIGIBLE.has(feed.status)) {
+      endedBy = `status:${feed.status}`;
+      break;
+    }
+    if (Date.now() >= deadlineMs) { endedBy = 'deadline'; break; }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
     feed = aisStreamStatusSnapshot();
     rows = aisStreamRows(AISSTREAM_CACHE_MAX);
     if (rows.length > 0 && !firstRowAt) firstRowAt = Date.now();
   }
-  return { rows, feed };
+  return {
+    rows,
+    feed,
+    endedBy: endedBy || (rows.length ? 'settle' : 'deadline'),
+    waitedMs: Math.max(0, Date.now() - startedAt),
+    firstRowMs: firstRowAt ? Math.max(0, firstRowAt - startedAt) : null,
+  };
+}
+
+/** True when the cached snapshot's box covers the requested region. */
+function serverlessCacheCoversRegion(cache, requestedRegion) {
+  if (!cache) return false;
+  return regionsEqual(cache.region, requestedRegion)
+    || regionContains(cache.region, requestedRegion);
+}
+
+/**
+ * The warm instance's last good snapshot, served explicitly as stale with its
+ * TRUE age and the reason a fresh collection was not available. Never returns
+ * a snapshot from a different region box.
+ */
+function staleServerlessOpenWaters(requestedRegion, now, reason) {
+  const cache = _openWatersServerlessCache;
+  if (!cache || !cache.rows.length) return null;
+  if (!serverlessCacheCoversRegion(cache, requestedRegion)) return null;
+  const age = Math.max(0, now - cache.fetchedAt);
+  if (age > AISSTREAM_STALE_MS) return null;
+  const ageText = age < 1000 ? `${age}ms` : `${Math.round(age / 1000)}s`;
+  const detail = typeof reason === 'string' && reason.trim() ? reason.trim() : null;
+  return {
+    rows: cache.rows,
+    entry: {
+      ...cache.entry,
+      status: 'stale',
+      error: detail
+        ? `${detail} — serving Open Waters snapshot from ${ageText} ago`
+        : `Open Waters snapshot cached — serving snapshot from ${ageText} ago while re-collecting`,
+      silentForMs: age,
+      collection: {
+        ...(cache.entry.collection || {}),
+        servedFrom: 'stale-cache',
+        snapshotAgeMs: age,
+      },
+    },
+    cached: true,
+  };
 }
 
 /** Fresh (or recently stale) serverless snapshot for the requested region, or null. */
 function serverlessCachedOpenWaters(requestedRegion, now) {
   const cache = _openWatersServerlessCache;
   if (!cache) return null;
-  const sameBox = regionsEqual(cache.region, requestedRegion)
-    || regionContains(cache.region, requestedRegion);
-  if (!sameBox) return null;
-  const age = now - cache.fetchedAt;
+  if (!serverlessCacheCoversRegion(cache, requestedRegion)) return null;
+  const age = Math.max(0, now - cache.fetchedAt);
   if (age <= openWatersMsEnv('OPENWATERS_SERVERLESS_CACHE_MS', OPENWATERS_SERVERLESS_CACHE_MS)) {
     return {
       rows: cache.rows,
@@ -5459,24 +5545,24 @@ function serverlessCachedOpenWaters(requestedRegion, now) {
         status: cache.rows.length ? 'live' : cache.entry.status,
         error: cache.rows.length ? null : cache.entry.error,
         silentForMs: cache.rows.length ? 0 : cache.entry.silentForMs,
+        collection: {
+          ...(cache.entry.collection || {}),
+          servedFrom: 'cache',
+          snapshotAgeMs: age,
+        },
       },
       cached: true,
     };
   }
   // Expired cache: serve it as an explicit stale snapshot while re-collecting
   // is backed off, instead of dropping vessels the viewer can still use.
-  if (cache.rows.length && age <= AISSTREAM_STALE_MS && now < _openWatersServerlessBackoffUntil) {
-    return {
-      rows: cache.rows,
-      entry: {
-        ...cache.entry,
-        status: 'stale',
-        error: _openWatersServerlessLastFailure?.error
-          || 'Open Waters snapshot cached — waiting for the next stream collection',
-        silentForMs: age,
-      },
-      cached: true,
-    };
+  if (now < _openWatersServerlessBackoffUntil) {
+    return staleServerlessOpenWaters(
+      requestedRegion,
+      now,
+      _openWatersServerlessLastFailure?.error
+        || 'Open Waters snapshot cached — waiting for the next stream collection',
+    );
   }
   return null;
 }
@@ -5484,25 +5570,69 @@ function serverlessCachedOpenWaters(requestedRegion, now) {
 /**
  * One serverless collection: open the single stream for this instance, wait a
  * bounded time for initial vessels, snapshot, then terminate the socket.
+ *
+ * Hardening (card t_3c358402):
+ *   - the wait cap tolerates a slow Vercel handshake (7 s, inside the client's
+ *     10 s timeout and the 30 s function budget);
+ *   - an empty wait that ended because the stream dropped for a transport
+ *     reason retries ONCE inside the same budget (old socket terminated first,
+ *     so never two concurrent streams on the free plan);
+ *   - a failed collection still serves the warm instance's last good snapshot
+ *     labelled stale with its true age instead of dropping the vessels;
+ *   - every collection logs its outcome (`endedBy`, attempts, rows, waitedMs)
+ *     plus rolling counters.
  */
 async function runServerlessOpenWatersCollection(region, key, base) {
   const startedAt = Date.now();
+  const deadlineMs = startedAt + openWatersMsEnv('OPENWATERS_INITIAL_WAIT_MS', OPENWATERS_INITIAL_WAIT_MS);
+  const settleMs = openWatersMsEnv('OPENWATERS_INITIAL_SETTLE_MS', OPENWATERS_INITIAL_SETTLE_MS);
+  const retryMinMs = openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_MIN_MS', OPENWATERS_SERVERLESS_RETRY_MIN_MS);
+  const retryDelayMs = openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_DELAY_MS', OPENWATERS_SERVERLESS_RETRY_DELAY_MS);
   // Fresh subscription: this socket is opened for this collection only, so
   // older rows must not be mistaken for fresh positions (or end the wait).
   _openWatersRegion = region;
   clearOpenWatersCache();
   _openWatersLastRequestAt = startedAt;
+  const stats = _openWatersServerlessStats;
   try {
-    ensureAisStreamConnection();
-    const { rows, feed } = await waitForOpenWatersInitialRows({
-      deadlineMs: startedAt + openWatersMsEnv('OPENWATERS_INITIAL_WAIT_MS', OPENWATERS_INITIAL_WAIT_MS),
-      settleMs: openWatersMsEnv('OPENWATERS_INITIAL_SETTLE_MS', OPENWATERS_INITIAL_SETTLE_MS),
-      targetRows: OPENWATERS_INITIAL_TARGET_ROWS,
-      pollMs: OPENWATERS_WAIT_POLL_MS,
-    });
+    let attempts = 0;
+    let wait = null;
+    while (attempts < 2) {
+      attempts += 1;
+      ensureAisStreamConnection();
+      wait = await waitForOpenWatersInitialRows({
+        deadlineMs,
+        settleMs,
+        targetRows: OPENWATERS_INITIAL_TARGET_ROWS,
+        pollMs: OPENWATERS_WAIT_POLL_MS,
+        startedAt,
+      });
+      if (wait.rows.length > 0) break;
+      const retryable = attempts === 1
+        && OPENWATERS_RETRY_ELIGIBLE_ENDINGS.has(wait.endedBy)
+        && deadlineMs - Date.now() >= retryMinMs;
+      if (!retryable) break;
+      stats.retried += 1;
+      console.warn(`[AIS:openwaters] serverless collection retry ${JSON.stringify({
+        key, endedBy: wait.endedBy, status: wait.feed.status, error: wait.feed.error ?? null, waitedMs: wait.waitedMs,
+      })}`);
+      // Free the stream slot before re-opening (free plan: 2 streams per
+      // account), then re-arm the watchdog for an immediate reconnect.
+      teardownIdleOpenWaters();
+      clearOpenWatersCache();
+      _openWatersRegion = region;
+      if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+    const { rows, feed, endedBy, waitedMs, firstRowMs } = wait;
     const entry = openWatersEntryFromFeed(base, feed, region);
     const finishedAt = Date.now();
+    stats.collections += 1;
     if (rows.length > 0) {
+      stats.live += 1;
+      if (attempts > 1) stats.recovered += 1;
+      entry.collection = {
+        endedBy, waitedMs, attempts, firstRowMs, rows: rows.length, servedFrom: 'stream',
+      };
       _openWatersServerlessCache = {
         key,
         region,
@@ -5513,15 +5643,41 @@ async function runServerlessOpenWatersCollection(region, key, base) {
       };
       _openWatersServerlessBackoffUntil = 0;
       _openWatersServerlessLastFailure = null;
-    } else {
-      _openWatersServerlessBackoffUntil = finishedAt
-        + openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_MS', OPENWATERS_SERVERLESS_RETRY_MS);
-      _openWatersServerlessLastFailure = {
-        status: entry.status === 'live' ? 'stale' : entry.status,
-        error: entry.error || 'Open Waters delivered no vessels in the collection window',
-      };
+      console.log(`[AIS:openwaters] serverless collection ${JSON.stringify({
+        outcome: 'live', key, endedBy, attempts, rows: rows.length, waitedMs, firstRowMs,
+        stats: { ...stats, emptyByEndedBy: { ...stats.emptyByEndedBy } },
+      })}`);
+      return { rows, entry };
     }
-    return { rows, entry };
+    stats.empty += 1;
+    stats.emptyByEndedBy[endedBy] = (stats.emptyByEndedBy[endedBy] || 0) + 1;
+    _openWatersServerlessBackoffUntil = finishedAt
+      + openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_MS', OPENWATERS_SERVERLESS_RETRY_MS);
+    const failure = {
+      status: entry.status === 'live' ? 'stale' : entry.status,
+      error: entry.error || 'Open Waters delivered no vessels in the collection window',
+    };
+    _openWatersServerlessLastFailure = failure;
+    entry.collection = {
+      endedBy, waitedMs, attempts, firstRowMs, rows: 0, servedFrom: 'none',
+    };
+    console.warn(`[AIS:openwaters] serverless collection ${JSON.stringify({
+      outcome: 'empty', key, endedBy, attempts, rows: 0, waitedMs, firstRowMs,
+      status: failure.status, error: failure.error,
+      stats: { ...stats, emptyByEndedBy: { ...stats.emptyByEndedBy } },
+    })}`);
+    const stale = staleServerlessOpenWaters(region, finishedAt, `Open Waters collection failed (${failure.error})`);
+    if (stale) {
+      // Name the failed attempt AND the age of the snapshot that is served.
+      stale.entry.collection = {
+        ...entry.collection,
+        servedFrom: 'stale-cache',
+        snapshotAgeMs: stale.entry.collection?.snapshotAgeMs ?? null,
+        snapshotRows: stale.rows.length,
+      };
+      return stale;
+    }
+    return { rows: [], entry };
   } finally {
     // Free the stream slot: the instance may be frozen after the response and
     // the free plan allows 2 streams per account.
@@ -5552,6 +5708,10 @@ async function collectOpenWatersServerless(incoming, base) {
         region: requestedRegion,
         error: failure?.error || 'Open Waters stream cooling down after an upstream failure',
         watchdog: 'serverless',
+        collection: {
+          endedBy: null, waitedMs: 0, attempts: 0, firstRowMs: null, rows: 0,
+          servedFrom: 'none', coolingDown: true,
+        },
       },
       backedOff: true,
     };

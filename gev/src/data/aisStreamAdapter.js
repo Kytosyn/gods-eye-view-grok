@@ -142,6 +142,23 @@ export async function decodeAisFrame(data) {
 export const AIS_MAX_FRAME_BYTES = 1_000_000;
 
 /**
+ * Decode a websocket close reason (Buffer in ws, string, or absent).
+ * @param {*} reason
+ * @returns {string}
+ */
+export function closeReasonText(reason) {
+  if (reason === null || reason === undefined) return '';
+  if (typeof reason === 'string') return reason.trim();
+  if (reason instanceof ArrayBuffer) return new TextDecoder().decode(reason).trim();
+  if (ArrayBuffer.isView(reason)) {
+    return new TextDecoder().decode(
+      reason.buffer.slice(reason.byteOffset, reason.byteOffset + reason.byteLength),
+    ).trim();
+  }
+  return String(reason).trim();
+}
+
+/**
  * Approximate a frame's size without decoding it. String length is in code
  * units rather than UTF-8 bytes, which only ever under-counts — fine for a
  * rejection threshold.
@@ -447,9 +464,19 @@ export function createAisStreamAdapter(options) {
       }));
     });
 
-    on('close', () => {
+    on('close', (code, reason) => {
       releaseSocketEntry(generation, socket);
-      runActions(owner, owner.onClose(generation));
+      // The close code/reason is the upstream's only explanation for dropping
+      // the stream (e.g. a policy or stream-limit close). Carry it into the
+      // watchdog error so a serverless collection miss is diagnosable.
+      const text = closeReasonText(reason).slice(0, 160);
+      const numericCode = Number.isFinite(Number(code)) ? Number(code) : null;
+      const suffix = [numericCode !== null ? `code ${numericCode}` : '', text].filter(Boolean).join(' ');
+      runActions(owner, owner.onClose(generation, {
+        code: numericCode,
+        reason: text,
+        message: suffix ? `AISStream websocket closed (${suffix})` : 'AISStream websocket closed',
+      }));
     });
   }
 

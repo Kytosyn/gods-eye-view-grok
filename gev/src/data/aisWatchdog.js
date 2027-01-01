@@ -379,12 +379,23 @@ export function createAisWatchdog(options = {}) {
     return [];
   }
 
-  /** The socket closed on its own. */
-  function onClose(eventGeneration) {
+  /**
+   * The socket closed on its own.
+   *
+   * `detail` carries the transport's close description (`{code, reason,
+   * message}`) so the reported error names WHY the upstream dropped the
+   * stream; without it the generic message is kept (same as before).
+   */
+  function onClose(eventGeneration, detail = {}) {
     if (!ownsGeneration(eventGeneration)) return [];
     release();
-    if (!error) error = 'AISStream websocket closed';
-    scheduleRetry('transport');
+    if (!error) {
+      const message = typeof detail?.message === 'string' && detail.message.trim()
+        ? detail.message.trim()
+        : 'AISStream websocket closed';
+      error = message;
+    }
+    scheduleRetry('transport', detail?.retryAfterMs);
     return [];
   }
 
