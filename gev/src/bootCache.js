@@ -14,6 +14,7 @@ import {
   reportBootError,
   reportBootPhase,
 } from './bootDebugBar.js';
+import { CESIUM_BASE_URL } from './cesiumBase.js';
 
 const emptyStore = () => ({
   host: null,
@@ -89,7 +90,7 @@ export function loadGlobeEngine(importer) {
 }
 
 export function startGlobeBoot({ loadMain } = {}) {
-  if (typeof window !== 'undefined') window.CESIUM_BASE_URL = '/cesium/';
+  if (typeof window !== 'undefined') window.CESIUM_BASE_URL = CESIUM_BASE_URL;
   mountBootDebugBar();
   const cache = store();
 

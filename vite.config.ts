@@ -1,4 +1,4 @@
-import { existsSync, cpSync, readdirSync } from "node:fs";
+import { existsSync, cpSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
@@ -14,14 +14,38 @@ import { appEnvPlugin } from "./scripts/app-env-plugin.mjs";
 import { isMigrationFile } from "./scripts/migration-plan.mjs";
 // @ts-expect-error vanilla GEV proxy plugin factory
 import { gevClientDefines, gevProxyPlugins } from "./gev/vite.config.js";
+// @ts-expect-error JS helper alongside the TS vite config
+import { readCesiumVersion } from "./scripts/cesium-version.mjs";
+// @ts-expect-error JS helper alongside the TS vite config
+import { cesiumBasePath, cesiumBaseUrl } from "./gev/src/cesiumBase.js";
 
 const workspaceRoot = fileURLToPath(new URL(".", import.meta.url));
 
+/**
+ * Cesium assets are served from `/cesium/<cesium-package-version>/`, read from
+ * `node_modules/cesium/package.json`. The version segment is what lets the
+ * deployment send `Cache-Control: immutable` for the whole tree: a Cesium
+ * upgrade changes every URL instead of overwriting files an immutable cache
+ * still holds.
+ */
+const CESIUM_VERSION = readCesiumVersion(workspaceRoot);
+const CESIUM_BASE_PATH = cesiumBasePath(CESIUM_VERSION);
+const CESIUM_BASE_URL = cesiumBaseUrl(CESIUM_VERSION);
+
 function ensureCesiumPublicAssets() {
   const src = join(workspaceRoot, "node_modules/cesium/Build/Cesium");
-  const dest = join(workspaceRoot, "public/cesium");
+  const cesiumRoot = join(workspaceRoot, "public/cesium");
+  const dest = join(cesiumRoot, CESIUM_VERSION);
   if (!existsSync(join(dest, "Workers"))) {
     cpSync(src, dest, { recursive: true });
+  }
+  // `public/cesium` is gitignored and fully generated: drop anything that is
+  // not the current version so the build can never emit a second (stale)
+  // Cesium tree beside the pinned one.
+  for (const entry of readdirSync(cesiumRoot)) {
+    if (entry !== CESIUM_VERSION) {
+      rmSync(join(cesiumRoot, entry), { recursive: true, force: true });
+    }
   }
 }
 
@@ -35,7 +59,7 @@ function cesiumAssetsPlugin(): Plugin {
       ensureCesiumPublicAssets();
       server.middlewares.use((req, res, next) => {
         const url = req.url?.split("?")[0] ?? "";
-        if (url.startsWith("/cesium/")) {
+        if (url.startsWith(CESIUM_BASE_URL)) {
           res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
         }
         next();
@@ -212,7 +236,11 @@ export default defineConfig(({ command, isPreview, mode }) => {
       strictPort: true,
     },
     resolve: { tsconfigPaths: true },
-    define: gevClientDefines(),
+    define: {
+      ...gevClientDefines(),
+      __GEV_CESIUM_VERSION__: JSON.stringify(CESIUM_VERSION),
+      __GEV_CESIUM_BASE_URL__: JSON.stringify(CESIUM_BASE_URL),
+    },
     ssr: {
       noExternal: ["cesium", "mersenne-twister"],
     },
@@ -250,6 +278,26 @@ export default defineConfig(({ command, isPreview, mode }) => {
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Vercel's default function wall is 10 s; the keyless /api/opensky
+            // proxy bounds its own upstreams to 4.5 s + 3 s, and Overpass can
+            // legitimately take 15–25 s on a cold mirror. 30 s gives both room
+            // (written to .vc-config.json maxDuration; still keyless, no paid
+            // plan features used).
+            vercel: {
+              functions: {
+                maxDuration: 30,
+              },
+            },
+            // The versioned Cesium tree is content-stable for a given Cesium
+            // release, so the deployment can keep it in the browser/CDN cache
+            // for a year. Emitted as a `headers` route ahead of the filesystem
+            // handle in `.vercel/output/config.json`; `vercel.json` carries
+            // the same rule for the platform config.
+            routeRules: {
+              [`${CESIUM_BASE_PATH}/**`]: {
+                headers: { "cache-control": "public, max-age=31536000, immutable" },
+              },
+            },
           }),
         ]
       : []),

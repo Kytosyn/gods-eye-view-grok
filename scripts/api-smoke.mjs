@@ -4,10 +4,14 @@
  * Deploy). Verifies a running server — dev :8080, built preview :8081, or a
  * deployed Vercel URL — serves every public-data layer honestly:
  *
- *   1. the app document and the Cesium static bundle (copied at build),
+ *   1. the app document and the version-pinned Cesium static bundle
+ *      (`/cesium/<cesium-version>/...`, cacheable for ≥ 1 week, shipped as
+ *      `public, max-age=31536000, immutable`),
  *   2. OpenSky aircraft, adsb.lol military, CelesTrak satellites (TLE text),
  *      Launch Library 2 launches and the Overpass proxy → HTTP 200,
  *   3. keyless search (`/api/geocode?q=Tokyo`) → 200 with a Tokyo result,
+ *      keyless encyclopedic search (`/api/wiki?q=Rotterdam`) → 200 Wikidata
+ *      rows with a coordinate near Rotterdam,
  *   4. keyless vessels (`/api/ais-live`) → 200 Digitraffic rows (Baltic Sea),
  *      `/api/ais-live/track` answers an honest empty sample list,
  *   5. keyed feeds stay honest without keys: `/api/firms` 200 `keyRequired`,
@@ -17,11 +21,13 @@
  *
  * Usage:
  *   node scripts/api-smoke.mjs [--url http://127.0.0.1:8080] [--out artifacts/api-smoke]
- * Exit code 0 = all checks pass, 1 = at least one failed. Writes report.json.
+ * Exit code 0 = no opaque failure (a labelled upstream outage prints DEGRADED
+ * and is counted separately), 1 = at least one FAIL. Writes report.json.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { classifyOpenSkyAircraft, summarizeSmokeResults } from "./api-smoke-rules.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_URL = "http://127.0.0.1:8080";
@@ -64,8 +70,27 @@ async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs
       // leave json null — the check reports the parse failure
     }
   }
-  return { status: res.status, contentType, text, json, ms: Date.now() - started };
+  return {
+    status: res.status,
+    contentType,
+    text,
+    json,
+    ms: Date.now() - started,
+    // `cacheControl` is what the Cesium version-pin check reads; `headers` is a
+    // plain lowercase map so `api-smoke-rules.mjs` (classifyOpenSkyAircraft) can
+    // read X-Flight-Source / X-Flight-Degraded / Retry-After case-insensitively.
+    cacheControl: res.headers.get("cache-control") || "",
+    headers: Object.fromEntries(res.headers.entries()),
+  };
 }
+
+/**
+ * The versioned Cesium tree must be cacheable for at least a week — the
+ * deployment ships `public, max-age=31536000, immutable`; anything below a
+ * week (today's `max-age=0` regression) means every page load revalidates the
+ * 6 MB Cesium.js and up to 392 asset URLs.
+ */
+const CESIUM_MIN_MAX_AGE_S = 604800;
 
 /** Each check returns { ok, detail, measured? }. */
 function buildChecks(baseUrl) {
@@ -85,21 +110,50 @@ function buildChecks(baseUrl) {
     {
       name: "cesium_static_assets",
       async run() {
-        const main = await request(baseUrl, "/cesium/Cesium.js", { timeoutMs: 30000 });
-        const worker = await request(baseUrl, "/cesium/Workers/createVerticesFromHeightmap.js", { timeoutMs: 30000 });
-        const ok = main.status === 200 && main.text.length > 1_000_000 && worker.status === 200 && worker.text.length > 0;
+        // Cesium is served from a version-pinned directory (/cesium/<version>/)
+        // so the whole tree can carry an immutable cache header. The version is
+        // read from the served document (`/`) rather than assumed, so the check
+        // works against dev, a preview build and production alike.
+        const doc = await request(baseUrl, "/", { timeoutMs: 30000 });
+        const versioned = /\/cesium\/([^/"'\s]+)\/Widgets\/widgets\.css/.exec(doc.text);
+        if (!versioned) {
+          return {
+            ok: false,
+            detail: `document (${doc.status}) has no versioned Cesium base — expected /cesium/<version>/Widgets/widgets.css`,
+          };
+        }
+        const base = `/cesium/${versioned[1]}/`;
+        const main = await request(baseUrl, `${base}Cesium.js`, { timeoutMs: 30000 });
+        const worker = await request(baseUrl, `${base}Workers/createVerticesFromHeightmap.js`, { timeoutMs: 30000 });
+        const maxAgeMatch = /max-age=(\d+)/i.exec(main.cacheControl);
+        const maxAge = maxAgeMatch ? Number(maxAgeMatch[1]) : null;
+        const cacheOk = maxAge !== null && maxAge >= CESIUM_MIN_MAX_AGE_S;
+        const ok =
+          main.status === 200 &&
+          main.text.length > 1_000_000 &&
+          worker.status === 200 &&
+          worker.text.length > 0 &&
+          cacheOk;
         return {
           ok,
-          detail: `Cesium.js ${main.status} ${main.text.length}B, Workers ${worker.status} ${worker.text.length}B`,
+          detail: `${base}Cesium.js ${main.status} ${main.text.length}B, cache-control ${JSON.stringify(
+            main.cacheControl || null,
+          )} (need max-age>=${CESIUM_MIN_MAX_AGE_S}), Workers ${worker.status} ${worker.text.length}B`,
+          measured: { base, cacheControl: main.cacheControl || null, maxAge },
         };
       },
     },
     {
       name: "api_opensky_aircraft",
       async run() {
-        const r = await request(baseUrl, "/api/opensky");
-        const states = Array.isArray(r.json?.states) ? r.json.states.length : null;
-        return { ok: r.status === 200 && states !== null, detail: `status ${r.status}, states ${states}`, measured: { states } };
+        // Send a view anchor exactly like the browser does (flights.js
+        // _flightApiUrl). If OpenSky stalls from this egress, the proxy answers
+        // with the labelled 250 nm adsb.lol regional snapshot (200,
+        // X-Flight-Source: adsb.lol) or an explicitly labelled degraded 503
+        // {degraded:true} + Retry-After — both reported by state, not as an
+        // opaque error.
+        const r = await request(baseUrl, "/api/opensky?lat=52.5200&lon=13.4050");
+        return classifyOpenSkyAircraft(r);
       },
     },
     {
@@ -165,6 +219,31 @@ function buildChecks(baseUrl) {
           ok,
           detail: `status ${r.status}, provider ${r.json?.provider}, first ${JSON.stringify(first?.label ?? null)}`,
           measured: { provider: r.json?.provider ?? null, label: first?.label ?? null },
+        };
+      },
+    },
+    {
+      name: "api_wiki_keyless_search",
+      async run() {
+        // Keyless encyclopedic search: Wikidata entity + P625 coordinate
+        // (Wikipedia is the secondary source). Rotterdam is Q34370 at ~51.92,4.48.
+        const r = await request(baseUrl, "/api/wiki?q=Rotterdam", { timeoutMs: 45000 });
+        const rows = Array.isArray(r.json?.results) ? r.json.results : [];
+        const located = rows.find(
+          (row) => Number.isFinite(row?.lat) && Number.isFinite(row?.lon)
+            && Math.abs(row.lat - 51.9) <= 0.3 && Math.abs(row.lon - 4.48) <= 0.3,
+        );
+        const ok = r.status === 200 && rows.length >= 1 && !!located;
+        return {
+          ok,
+          detail: `status ${r.status}, provider ${r.json?.provider}, rows ${rows.length}, `
+            + `located ${located ? `${located.title} @ ${located.lat.toFixed(2)},${located.lon.toFixed(2)}` : "none"}`,
+          measured: {
+            provider: r.json?.provider ?? null,
+            rows: rows.length,
+            lat: located?.lat ?? null,
+            lon: located?.lon ?? null,
+          },
         };
       },
     },
@@ -252,21 +331,23 @@ async function main() {
   for (const check of checks) {
     try {
       const outcome = await check.run();
-      results.push({ name: check.name, ...outcome });
-      console.log(`[api-smoke] ${outcome.ok ? "PASS" : "FAIL"} ${check.name} — ${outcome.detail}`);
+      const state = outcome.state || (outcome.ok ? "live" : "error");
+      results.push({ name: check.name, state, ...outcome });
+      const label = outcome.ok ? "PASS" : (state === "upstream-unavailable" ? "DEGRADED" : "FAIL");
+      console.log(`[api-smoke] ${label} ${check.name} — ${outcome.detail}`);
     } catch (err) {
       const detail = String(err?.message || err).slice(0, 300);
-      results.push({ name: check.name, ok: false, detail });
+      results.push({ name: check.name, state: "error", ok: false, detail });
       console.log(`[api-smoke] FAIL ${check.name} — ${detail}`);
     }
   }
 
-  const passed = results.filter((r) => r.ok).length;
-  const failed = results.length - passed;
+  const { passed, degraded, failed } = summarizeSmokeResults(results);
   const report = {
     baseUrl,
     checkedAt: new Date().toISOString(),
     passed,
+    degraded,
     failed,
     total: results.length,
     results,
@@ -274,7 +355,11 @@ async function main() {
   mkdirSync(args.out, { recursive: true });
   const reportPath = join(args.out, "report.json");
   writeFileSync(reportPath, JSON.stringify(report, null, 2));
-  console.log(`[api-smoke] ${passed}/${results.length} passed${failed ? `, ${failed} failed` : ""} — report ${reportPath}`);
+  if (degraded) {
+    const names = results.filter((r) => !r.ok && r.state === "upstream-unavailable").map((r) => r.name);
+    console.log(`[api-smoke] DEGRADED: ${degraded} labelled upstream outage(s) — ${names.join(", ")} (reported state, not an app failure)`);
+  }
+  console.log(`[api-smoke] ${passed}/${results.length} passed${degraded ? `, ${degraded} degraded` : ""}${failed ? `, ${failed} failed` : ""} — report ${reportPath}`);
   process.exitCode = failed ? 1 : 0;
 }
 

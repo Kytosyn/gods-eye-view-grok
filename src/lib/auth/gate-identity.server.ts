@@ -5,6 +5,7 @@ import {
   type JWTVerifyGetKey,
 } from "jose";
 import { env, isWorkspacePreview } from "../env.server.ts";
+import { AUTH_ENV, authFlagEnabled } from "./config.ts";
 
 export const GATE_IDENTITY_HEADER = "x-grok-identity";
 export const GATE_JWKS_PATH = "/__gate/identity-key";
@@ -12,8 +13,8 @@ export const GATE_JWKS_PATH = "/__gate/identity-key";
 const JWKS_CACHE_TTL_MS = 300_000;
 const PREVIEW_AUDIENCE = "preview";
 export const PREVIEW_GATE_ORIGIN = "http://127.0.0.1:6014";
-const FALLBACK_EMAIL_DOMAIN = "viewer.grok.invalid";
-const FALLBACK_NAME = "Grok user";
+const FALLBACK_EMAIL_DOMAIN = "viewer.gate.invalid";
+const FALLBACK_NAME = "Gate viewer";
 
 export type GateIdentity = {
   sub: string;
@@ -26,8 +27,9 @@ export type GateJwks = { keys: JWK[] };
 
 export type JwksFetch = (url: string) => Promise<GateJwks | null>;
 
+/** Gate identity is fail-closed too: only for an explicit `VITE_AUTH_ENABLED=true`. */
 export function gateIdentityEnabled(): boolean {
-  return env("VITE_AUTH_ENABLED") !== "false";
+  return authFlagEnabled(env(AUTH_ENV.enabled));
 }
 
 export function gateTokenAudience(): string {
@@ -155,6 +157,15 @@ export function resolveGateEndpoints(headers: Headers): GateEndpoints | null {
   if (!issuer) return null;
 
   return { issuer, jwksUrl: `${issuer}${GATE_JWKS_PATH}` };
+}
+
+/**
+ * Issuer recorded on the linked account for a gate-materialized session: the
+ * resolved gate issuer for this request, else the deployer-configured
+ * `AUTH_ISSUER`. No hardcoded platform issuer.
+ */
+export function gateAccountIssuer(headers: Headers): string {
+  return resolveGateEndpoints(headers)?.issuer ?? env(AUTH_ENV.issuer) ?? "gate";
 }
 
 export type GateLinkedAccount = { providerId: string; accountId: string };

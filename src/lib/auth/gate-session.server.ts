@@ -8,6 +8,7 @@ import {
 import { handleOAuthUserInfo } from "better-auth/oauth2";
 import {
   GATE_IDENTITY_HEADER,
+  gateAccountIssuer,
   gateIdentityEnabled,
   gateIdentityFromHeaders,
   gateIdentityUserInfo,
@@ -15,8 +16,7 @@ import {
 } from "./gate-identity.server";
 import { GATE_SESSION_MARKER_COOKIE } from "./gate-session-marker";
 
-export const GATE_PROVIDER_ID = "grok-gate";
-const GATE_ACCOUNT_ISSUER = "https://grok.com";
+export const GATE_PROVIDER_ID = "gate";
 const LOG = "[gate-identity]";
 
 type GateAccount = Parameters<typeof handleOAuthUserInfo>[1]["account"];
@@ -207,7 +207,7 @@ function removeRequestCookie(headers: Headers, name: string): void {
 
 export function gateIdentitySessions() {
   return {
-    id: "grok-gate-identity",
+    id: "gate-identity",
     hooks: {
       before: [
         {
@@ -219,7 +219,7 @@ export function gateIdentitySessions() {
               console.error(`${LOG} no request headers on /get-session`);
               return;
             }
-            // Bearer auth (live-preview popup) already carries a session — leave it alone.
+            // Bearer auth (embedded-iframe popup) already carries a session — leave it alone.
             if (inbound.get("authorization")) return;
             if (!inbound.get(GATE_IDENTITY_HEADER)) {
               await clearGateMarkerIfPresent(ctx, inbound);
@@ -282,7 +282,7 @@ export function gateIdentitySessions() {
                 userInfo: gateIdentityUserInfo(identity),
                 account: {
                   providerId: GATE_PROVIDER_ID,
-                  issuer: GATE_ACCOUNT_ISSUER,
+                  issuer: gateAccountIssuer(inbound),
                   accountId: identity.sub,
                 } as GateAccount,
               });
