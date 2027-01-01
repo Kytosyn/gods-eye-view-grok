@@ -269,8 +269,11 @@ function buildChecks(baseUrl) {
       async run() {
         // Multi-source contract (Vercel production): each source reports its
         // real status/rowCount and the combined label never names a source
-        // that is neither live nor carrying rows. Open Waters must actually
-        // deliver vessels when it reports live.
+        // that is neither live nor carrying rows. The combined `attribution`
+        // uses the same rule: credits name only contributing sources, so a
+        // disabled source (e.g. Pelyr) is never credited in the combined
+        // string while its per-source `sources[].attribution` stays intact.
+        // Open Waters must actually deliver vessels when it reports live.
         const r = await request(baseUrl, "/api/ais-live?maxRows=50&lat=1.29&lon=103.85", { timeoutMs: 60000 });
         if (r.status !== 200 || !r.json) {
           return { ok: false, detail: `status ${r.status}, non-JSON or no body` };
@@ -310,11 +313,25 @@ function buildChecks(baseUrl) {
         if (ow && ow.status === "live" && !(Number(ow.rowCount) > 0)) {
           problems.push("openwaters reports live with 0 rows");
         }
+        const combinedAttribution = typeof r.json.attribution === "string" ? r.json.attribution : "";
+        if (typeof r.json.attribution !== "string") problems.push("top-level attribution missing");
+        for (const source of sources) {
+          const own = String(source?.attribution ?? "");
+          if (!own) continue;
+          const contributes = contributing.includes(source);
+          if (contributes && !combinedAttribution.includes(own)) {
+            problems.push(`${source?.id} credit missing from combined attribution`);
+          }
+          if (!contributes && combinedAttribution.includes(own)) {
+            problems.push(`${source?.id} (${source?.status}, ${Number(source?.rowCount) || 0} rows) still credited in combined attribution`);
+          }
+        }
         return {
           ok: problems.length === 0,
-          detail: `status ${r.status}, ${summary.join(", ")}, sourceLabel ${JSON.stringify(label)}${problems.length ? ` — ${problems.join("; ")}` : ""}`,
+          detail: `status ${r.status}, ${summary.join(", ")}, sourceLabel ${JSON.stringify(label)}, combined attribution ${JSON.stringify(combinedAttribution.slice(0, 120))}${combinedAttribution.length > 120 ? "…" : ""}${problems.length ? ` — ${problems.join("; ")}` : ""}`,
           measured: {
             sourceLabel: label,
+            attribution: combinedAttribution,
             sources: sources.map((source) => ({
               id: source?.id ?? null,
               status: source?.status ?? null,

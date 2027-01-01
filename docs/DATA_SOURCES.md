@@ -99,6 +99,13 @@ The proxies are designed to stay inside each upstream's public limits:
   relayed. **Disabled by default** (`PELYR_ENABLED=1` + `PELYR_API_KEY`
   required) until Pelyr confirms public map-display use; skipped cleanly when
   the key is absent.
+- **Multi-source `/api/ais-live` attribution honesty** — the combined
+  `sourceLabel` and `attribution` name only sources that actually contributed
+  to that response (status `live` or `rowCount > 0`; when none contribute yet,
+  only the enabled sources the deployment can serve). A disabled or
+  unconfigured source (for example Pelyr with `PELYR_ENABLED` unset) is never
+  credited in the combined `attribution`, while its own `sources[].attribution`
+  entry keeps its full required credit for attribution/audit purposes.
 - **Overpass** — 7-day disk cache (30 days for boundary queries), 22 s
   upstream timeout, mirror failover.
 - **NASA FIRMS** — 5,000 transactions / 10 min per `FIRMS_MAP_KEY`; responses
