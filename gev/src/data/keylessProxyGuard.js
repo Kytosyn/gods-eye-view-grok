@@ -9,8 +9,17 @@
  * Vercel deployment every serverless invocation egresses from the shared
  * project IPs, so one caller hammering a proxy degrades the layer for every
  * viewer. Each mount therefore gets a fixed 60 s window: `max` requests per
- * client address and a `globalMax` backstop across all clients so a single
- * host cannot starve the rest.
+ * viewer and a `globalMax` backstop across all viewers so a single host cannot
+ * starve the rest.
+ *
+ * The bucket key is `clientKey(req)` (`gev/src/data/proxyHttp.js`), which is
+ * deployment-aware: on a deployed Vercel function (`VERCEL` set) it is the
+ * client IP Vercel writes at the edge (`x-vercel-forwarded-for`, then
+ * `x-real-ip` — both platform-overwritten, never `x-forwarded-for`), because
+ * the socket peer there is the shared Vercel edge address for every viewer.
+ * Locally (Vite dev/preview, tests) it is the socket peer address. With no
+ * usable platform header on Vercel it falls back to the socket key rather than
+ * a shared constant.
  *
  * Over-limit: HTTP 429 `{ error: 'rate limit exceeded' }` with
  * `Retry-After: 10` (same shape as the `/api/geocode` proxy). Under-limit the

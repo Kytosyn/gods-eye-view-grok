@@ -348,10 +348,19 @@ Acceptance checks:
 `gev/src/data/keylessProxyGuard.js` holds `KEYLESS_PROXY_LIMITS` and
 `guardKeylessProxy(mount, req, res, limiter)` (re-exported from
 `gev/vite.config.js`), built on the same `makeRateLimiter` as the geocode /
-Overpass / route proxies. Each mount is a fixed 60 s window keyed on the real
-socket peer address (`clientKey`, no `X-Forwarded-For` trust): `max` requests
-per client, `globalMax` across all clients so one host cannot starve the rest.
-Over-limit → HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`
+Overpass / route proxies. Each mount is a fixed 60 s window: `max` requests per
+viewer, `globalMax` across all viewers so one host cannot starve the rest. The
+bucket key is `clientKey(req)` (`gev/src/data/proxyHttp.js`), which is
+deployment-aware: on a deployed Vercel function (`VERCEL` set) it is the client
+IP the platform writes at the edge — `x-vercel-forwarded-for`, then
+`x-real-ip`, both overwritten by Vercel at its edge so a client cannot supply
+them — because the socket peer there is the shared Vercel edge address for
+every viewer, not the viewer. Everywhere else (Vite dev/preview, tests) the
+socket peer address is the key, exactly as before, and `x-forwarded-for` is
+never read (generic client-supplied header, and its left-most entry is
+whatever the caller sent). With no usable platform header on Vercel the key
+falls back to the socket address rather than a shared constant. Over-limit →
+HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`
 (the `/api/geocode` shape); under-limit behaviour and cache headers
 (`X-OpenSky-Cache`, `x-tle-cache`, `X-ADS-B-Cache`, `X-GEV-Cache`) are
 unchanged. On Vercel all invocations share the project's egress IPs, so these
@@ -359,7 +368,7 @@ limits protect the upstream quotas (OpenSky anonymous credits, CelesTrak GP
 update window, adsb.lol, Digitraffic AIS, Re:Earth, GBFS, CCTV, Launch Library
 2) for every viewer.
 
-| Mount | Per client / 60 s | Global / 60 s | Upstream |
+| Mount | Per viewer / 60 s | Global / 60 s | Upstream |
 |---|---|---|---|
 | `/api/opensky` | 60 | 180 | OpenSky `/states/all` (proxy credit governor still applies) |
 | `/api/celestrak` | 60 | 300 | CelesTrak `gp.php` (6 h cache; update window respected) |
@@ -379,11 +388,15 @@ a bypass. CelesTrak is 60/min rather than the suggested 120/min (globalMax 300
 keeps the suggested 5:1 ratio): a cold browser load fetches the six groups once
 and the proxy caches them for 6 h, so 60/min is still generous, and it keeps
 the 65-request acceptance loop (`seq 1 65`) tripping 429 at request 61. Tests:
-`gev/src/data/keylessProxyGuard.test.mjs` (11 deterministic
-tests — table, guard 429 shape, `globalMax` backstop, and HTTP-level proof
+`gev/src/data/keylessProxyGuard.test.mjs` (18 deterministic
+tests — table, guard 429 shape, `globalMax` backstop, HTTP-level proof
 against the real collected handlers for `/api/opensky`, `/api/celestrak`,
-`/api/ais-live` plus every other listed mount, with a second client key shown
-to be unstarved). Still unthrottled and out of this table: `/api/radio`
+`/api/ais-live` plus every other listed mount, and the deployment-aware key:
+`VERCEL=1` puts two viewers with different `x-real-ip` in different buckets
+(viewer A's 61st → 429, viewer B still 200), gives 70 distinct viewers 70
+buckets on one peer socket, keeps a viewer rotating `x-forwarded-for` in one
+bucket, and leaves `VERCEL` unset identical to the socket-key behaviour).
+Still unthrottled and out of this table: `/api/radio`
 (radio-browser.info directory) and `/api/tomtom` (keyless, already under its
 own daily budget governor).
 

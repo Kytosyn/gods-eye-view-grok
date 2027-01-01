@@ -16,6 +16,12 @@ import {
   keylessProxyLimit,
   makeKeylessProxyLimiter,
 } from './keylessProxyGuard.js';
+import {
+  VERCEL_CLIENT_IP_HEADERS,
+  clientKey,
+  normalizeClientIp,
+  socketClientKey,
+} from './proxyHttp.js';
 
 // Must be set BEFORE gev/vite.config.js is imported: several proxy factories
 // resolve their disk cache path at construction time.
@@ -108,7 +114,7 @@ async function startStack() {
   const { port } = server.address();
   return {
     port,
-    request(urlPath, { localAddress = '127.0.0.1', method = 'GET' } = {}) {
+    request(urlPath, { localAddress = '127.0.0.1', method = 'GET', headers = {} } = {}) {
       return new Promise((resolve, reject) => {
         const req = http.request(
           {
@@ -118,7 +124,7 @@ async function startStack() {
             method,
             localAddress,
             agent: false,
-            headers: { connection: 'close' },
+            headers: { connection: 'close', ...headers },
           },
           (res) => {
             const chunks = [];
@@ -363,6 +369,179 @@ test('every remaining keyless mount is guarded: max requests pass through, the n
       await h.close();
     }
   });
+});
+
+// --- Deployment-aware client key (CoS review cycle 7) ----------------------
+//
+// On a deployed Vercel function the socket peer is the edge network, shared by
+// every viewer, so the key must come from the platform-set client IP headers.
+// Locally (VERCEL unset) the socket peer stays the key exactly as before.
+
+test('clientKey is deployment-aware: platform client IP on Vercel, socket peer locally, socket fallback without a usable header', () => {
+  // VERCEL unset (dev server / preview / tests): the socket peer is the key and
+  // any forwarding header is ignored — a client-supplied header must not mint
+  // fresh quota.
+  assert.equal(clientKey({ headers: { 'x-real-ip': '203.0.113.7' }, socket: { remoteAddress: '127.0.0.1' } }, {}), '127.0.0.1');
+  assert.equal(clientKey({ headers: { 'x-vercel-forwarded-for': '203.0.113.7' }, socket: { remoteAddress: '127.0.0.2' } }, {}), '127.0.0.2');
+  assert.equal(clientKey({ socket: { remoteAddress: '127.0.0.3' } }, {}), '127.0.0.3');
+  assert.equal(clientKey({}, {}), 'local', 'existing no-socket placeholder unchanged');
+
+  const vercel = { VERCEL: '1' };
+  const req = (headers, remoteAddress = '10.0.0.1') => ({ headers, socket: { remoteAddress } });
+  // Two viewers share the same edge peer socket but key differently.
+  assert.equal(clientKey(req({ 'x-real-ip': '203.0.113.7' }), vercel), '203.0.113.7');
+  assert.equal(clientKey(req({ 'x-real-ip': '198.51.100.9' }), vercel), '198.51.100.9');
+  // x-forwarded-for alone is never used (client-controlled header).
+  assert.equal(clientKey(req({ 'x-forwarded-for': '203.0.113.7' }), vercel), '10.0.0.1');
+  // x-vercel-forwarded-for is preferred over x-real-ip when both are present.
+  assert.equal(
+    clientKey(req({ 'x-vercel-forwarded-for': '198.51.100.9', 'x-real-ip': '203.0.113.7' }), vercel),
+    '198.51.100.9',
+  );
+  // Only platform headers are consulted, in the documented order.
+  assert.deepEqual([...VERCEL_CLIENT_IP_HEADERS], ['x-vercel-forwarded-for', 'x-real-ip']);
+  // No trustworthy header → the socket key, never a shared constant.
+  assert.equal(clientKey(req({ 'x-real-ip': 'not-an-ip' }), vercel), '10.0.0.1');
+  assert.equal(clientKey(req({ 'x-real-ip': '' }), vercel), '10.0.0.1');
+  assert.equal(clientKey(req({}), vercel), '10.0.0.1');
+  // Works against a Fetch Headers object too (the deployed adapter builds one).
+  const fetchReq = { headers: new Headers({ 'x-real-ip': '203.0.113.44' }), socket: { remoteAddress: '10.0.0.1' } };
+  assert.equal(clientKey(fetchReq, vercel), '203.0.113.44');
+  assert.equal(socketClientKey(req({ 'x-real-ip': '203.0.113.7' })), '10.0.0.1');
+});
+
+test('normalizeClientIp canonicalises platform header values and rejects non-addresses', () => {
+  assert.equal(normalizeClientIp('203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeClientIp(' 203.0.113.7 '), '203.0.113.7');
+  assert.equal(normalizeClientIp('::ffff:203.0.113.7'), '203.0.113.7', 'IPv4-mapped IPv6 folds to IPv4');
+  assert.equal(normalizeClientIp('[2001:db8::1]:443'), '2001:db8::1');
+  assert.equal(normalizeClientIp('2001:DB8::1'), '2001:db8::1');
+  assert.equal(normalizeClientIp('203.0.113.7:51234'), '203.0.113.7');
+  // A list resolves to the right-most (edge-side) address, never the client's
+  // left-most entry.
+  assert.equal(normalizeClientIp('1.2.3.4, 203.0.113.7'), '203.0.113.7');
+  assert.equal(normalizeClientIp('unknown, not-an-ip'), '');
+  assert.equal(normalizeClientIp(''), '');
+  assert.equal(normalizeClientIp(undefined), '');
+  assert.equal(normalizeClientIp('not-an-ip'), '');
+});
+
+test('VERCEL=1: globalMax still fires before any viewer reaches max when viewers share the budget', () => {
+  process.env.VERCEL = '1';
+  try {
+    const limiter = makeKeylessProxyLimiter('/api/x', { table: { '/api/x': { max: 10, globalMax: 3 } } });
+    const reqFrom = (ip) => ({ headers: { 'x-real-ip': ip }, socket: { remoteAddress: '10.0.0.1' } });
+    // Three distinct viewers, one request each: the window total reaches 3.
+    for (const ip of ['203.0.113.1', '203.0.113.2', '203.0.113.3']) {
+      assert.equal(guardKeylessProxy('/api/x', reqFrom(ip), fakeRes(), limiter), true, `${ip} inside the global budget`);
+    }
+    // A fourth, brand-new viewer is stopped by the global backstop long before
+    // any per-viewer `max` (10) is reached.
+    const blocked = fakeRes();
+    assert.equal(guardKeylessProxy('/api/x', reqFrom('203.0.113.4'), blocked, limiter), false);
+    assert.equal(blocked.statusCode, 429);
+  } finally {
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL=1: viewer A exhausts its own 60/min bucket (61st → 429) while viewer B on the same peer socket still gets 200', async () => {
+  process.env.VERCEL = '1';
+  const h = await startStack();
+  try {
+    const viewerA = { 'x-real-ip': '203.0.113.7' };
+    const viewerB = { 'x-real-ip': '198.51.100.9' };
+    for (let i = 1; i <= 60; i += 1) {
+      const r = await h.request('/api/opensky', { headers: viewerA });
+      assert.equal(r.status, 200, `viewer A request ${i}/60 (body: ${r.body.slice(0, 120)})`);
+    }
+    const over = await h.request('/api/opensky', { headers: viewerA });
+    assertRateLimited(over, '/api/opensky viewer A 61st');
+    const b = await h.request('/api/opensky', { headers: viewerB });
+    assert.equal(b.status, 200, 'viewer B has its own bucket on the same edge peer socket');
+    assert.ok(b.headers['x-opensky-cache'], 'cache header preserved for viewer B');
+    // Viewer A is still blocked, viewer B's own 61st trips its own bucket.
+    assertRateLimited(await h.request('/api/opensky', { headers: viewerA }), '/api/opensky viewer A still blocked');
+    for (let i = 2; i <= 60; i += 1) {
+      const r = await h.request('/api/opensky', { headers: viewerB });
+      assert.equal(r.status, 200, `viewer B request ${i}/60`);
+    }
+    assertRateLimited(await h.request('/api/opensky', { headers: viewerB }), '/api/opensky viewer B 61st');
+  } finally {
+    await h.close();
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL=1: 70 distinct viewers (different x-real-ip, x-forwarded-for, x-vercel-forwarded-for, one peer socket) each get their own quota — no 429 at request 61', async () => {
+  process.env.VERCEL = '1';
+  const h = await startStack();
+  try {
+    const statuses = [];
+    const first429 = [];
+    for (let n = 1; n <= 70; n += 1) {
+      const ip = `198.51.100.${n}`;
+      const r = await h.request('/api/celestrak/stations', {
+        headers: { 'x-real-ip': ip, 'x-forwarded-for': ip, 'x-vercel-forwarded-for': ip },
+      });
+      statuses.push(r.status);
+      if (r.status === 429) first429.push(n);
+    }
+    assert.deepEqual(first429, [], `no viewer is rate limited at one request each (429s at: ${first429.join(',')})`);
+    assert.equal(statuses.filter((s) => s === 200).length, 70, 'all 70 viewers served');
+    assert.equal(statuses[60], 200, 'request 61 is a new viewer bucket, not the 61st hit on one bucket');
+  } finally {
+    await h.close();
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL=1: one viewer rotating x-forwarded-for with a fixed x-real-ip stays in one bucket', async () => {
+  process.env.VERCEL = '1';
+  const h = await startStack();
+  try {
+    const max = KEYLESS_PROXY_LIMITS['/api/ais-live'].max;
+    const fixed = '203.0.113.7';
+    for (let i = 1; i <= max; i += 1) {
+      const r = await h.request('/api/ais-live', {
+        headers: { 'x-real-ip': fixed, 'x-forwarded-for': `192.0.2.${i}`, 'x-vercel-forwarded-for': fixed },
+      });
+      assert.equal(r.status, 200, `rotating x-forwarded-for request ${i}/${max} status`);
+    }
+    // Same viewer, a brand-new x-forwarded-for value: still the 61st hit.
+    const over = await h.request('/api/ais-live', {
+      headers: { 'x-real-ip': fixed, 'x-forwarded-for': '192.0.2.250', 'x-vercel-forwarded-for': fixed },
+    });
+    assertRateLimited(over, '/api/ais-live rotating x-forwarded-for');
+    // A different platform client IP is a different viewer.
+    const other = await h.request('/api/ais-live', {
+      headers: { 'x-real-ip': '198.51.100.9', 'x-forwarded-for': '192.0.2.250', 'x-vercel-forwarded-for': '198.51.100.9' },
+    });
+    assert.equal(other.status, 200, 'another viewer is not blocked by the rotating-header client');
+  } finally {
+    await h.close();
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL unset: the socket peer stays the key — rotating x-real-ip does not mint quota locally', async () => {
+  delete process.env.VERCEL;
+  const h = await startStack();
+  try {
+    const max = KEYLESS_PROXY_LIMITS['/api/celestrak'].max;
+    for (let i = 1; i <= max; i += 1) {
+      // Headers a local client could send; they must be ignored off Vercel.
+      const r = await h.request('/api/celestrak/stations', { headers: { 'x-real-ip': `198.51.100.${i}` } });
+      assert.equal(r.status, 200, `local request ${i}/${max} status`);
+    }
+    const over = await h.request('/api/celestrak/stations', { headers: { 'x-real-ip': '198.51.100.240' } });
+    assertRateLimited(over, '/api/celestrak local socket key');
+    // A second real socket peer still has its own bucket (existing behaviour).
+    const second = await h.request('/api/celestrak/stations', { localAddress: '127.0.0.2' });
+    assert.equal(second.status, 200, 'second local socket peer keeps its own budget');
+  } finally {
+    await h.close();
+  }
 });
 
 test('cleanup: restore fetch and remove the temp cache dir', async () => {
