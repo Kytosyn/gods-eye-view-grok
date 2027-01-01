@@ -24,8 +24,12 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
   Connect handlers through `server/middleware/gev-api.ts` +
   `gev/connect-adapter.mjs` (Nitro `vercel` preset).
 - **Assets**: Cesium static bundle copied from `node_modules/cesium` to
-  `public/cesium` at build (gitignored); 3D models in `public/models` with
-  attribution in `public/models/README.md`; `public/og.jpg` share card.
+  `public/cesium/<cesium-version>/` at build (version read from
+  `node_modules/cesium/package.json`, gitignored) and served from the
+  version-pinned `/cesium/<cesium-version>/` base with
+  `Cache-Control: public, max-age=31536000, immutable`; 3D models in
+  `public/models` with attribution in `public/models/README.md`; `public/og.jpg`
+  share card.
 
 ### Data sources (public only)
 
@@ -247,15 +251,24 @@ Shipped on branch `bot/t_431f55a7`:
     send no body.
   - Regression tests: `gev/src/deploy-adapter.test.mjs` (3 tests).
 - **`scripts/api-smoke.mjs`** (`npm run test:api [-- --url <base>] [--out <dir>]`)
-  — 14 checks: app document + Cesium static assets, OpenSky, adsb.lol,
-  CelesTrak (`stations`), launches, Overpass, keyless geocode, keyless
-  encyclopedic search (`/api/wiki?q=Rotterdam`, added in CoS review cycle 2),
-  keyless Digitraffic vessels + track, FIRMS honest keyless state, TomTom
-  status, terrain heights, debug-log POST. Writes
+  — 14 checks: app document + version-pinned Cesium static assets, OpenSky,
+  adsb.lol, CelesTrak (`stations`), launches, Overpass, keyless geocode,
+  keyless encyclopedic search (`/api/wiki?q=Rotterdam`, added in CoS review
+  cycle 2), keyless Digitraffic vessels + track, FIRMS honest keyless state,
+  TomTom status, terrain heights, debug-log POST. `cesium_static_assets` reads
+  the versioned base from the served `/` document
+  (`/cesium/<version>/Widgets/widgets.css`), requests
+  `<base>Cesium.js` + `<base>Workers/createVerticesFromHeightmap.js`, and
+  requires `cache-control` on `Cesium.js` to carry `max-age=` ≥ 604800
+  (604800 = 7 days; it reports the measured header when it does not). Writes
   `artifacts/api-smoke/report.json`. (15 checks with the `/api/wiki` check.)
 - **`vercel.json`** — `framework: null`, `installCommand: npm ci`,
   `buildCommand: npm run build` (Nitro writes `.vercel/output`; function
-  runtime `nodejs24.x`; `.vercel/output/static/cesium` 23 MB present).
+  runtime `nodejs24.x`; `.vercel/output/static/cesium/<version>` 21.6 MiB
+  present), plus `headers` for `/cesium/(.*)` →
+  `Cache-Control: public, max-age=31536000, immutable`. The same rule is
+  emitted into `.vercel/output/config.json` from the Nitro `routeRules`
+  (`/cesium/<version>/**`) so the filesystem handle serves the tree with it.
 - **`startup.sh`** — repo-relative (`cd "$(dirname "$0")"`), no `/workspace`.
 
 Deploy-artifact gate, added on `bot/t_c2096f2c` (stacked on `bot/t_431f55a7`,
@@ -263,12 +276,21 @@ PR #2):
 
 - **`scripts/check-deploy-artifact.mjs`** — `npm run check:deploy [-- --out <dir>]`
   (default report dir `artifacts/deploy-artifact`; `VERCEL_OUTPUT_DIR` points it
-  at another build output). 14 deterministic assertions on `.vercel/output`,
+  at another build output). 18 deterministic assertions on `.vercel/output`,
   with no external network call and no dev server:
   - `config.json` parses; routes carry `{handle:"filesystem"}` and the
     `/(.*)` → `/__server` dest route after it;
-  - `static/cesium/Cesium.js`, a non-empty `static/cesium/Workers/`, and
-    ≥ 20 MiB under `static/cesium` (~21.6 MiB);
+  - the Cesium version resolves from `node_modules/cesium/package.json`
+    (`cesium_version_resolved`, 1.145.0 on this checkout) and the bundle lives
+    under that pinned directory: `static/cesium/<version>/Cesium.js` (≥ 1 MB),
+    a non-empty `static/cesium/<version>/Workers/` (110 files), and ≥ 20 MiB
+    under `static/cesium/<version>` (21.6 MiB in 392 files);
+  - `cesium_unversioned_path_absent` — no bare `static/cesium/Cesium.js` and no
+    stale sibling entry beside the pinned version directory;
+  - `cesium_immutable_header_route` — `.vercel/output/config.json` carries a
+    `cache-control: public, max-age=31536000, immutable` route for
+    `/cesium/<version>/(.*)` ahead of the filesystem handle, and `vercel.json`
+    carries the same value for `/cesium/(.*)`;
   - `functions/__server.func/index.mjs` is a non-trivial entrypoint with a
     default export;
   - the built function, booted with `srvx --prod --port 0` and `VERCEL=1`
@@ -276,6 +298,10 @@ PR #2):
     `<title>God's Eye View</title>` + `#gev-mount` and serves the
     `#community-btn` GitHub link from the client chunk the document references
     (the GEV shell is client-rendered, so the anchor lives in `/assets/*.js`);
+    `cesium_versioned_document_base` requires the document to link
+    `href="/cesium/<version>/Widgets/widgets.css"` (not the unversioned
+    `/cesium/Widgets/widgets.css`) and a referenced client chunk to embed the
+    versioned base URL;
     `GET /api/geocode` (no `q`) → 400 JSON; `POST /api/geocode` → 405 JSON;
     `GET /api/firms` keyless → 200 JSON `keyRequired: true`;
   - after those requests nothing was written to the checkout (`.gev-cache/`,
@@ -324,6 +350,65 @@ Residual deploy notes:
   `PreviewHostBridge`)~~ **Resolved in CoS review cycle 1** (card t_75efc41f).
   The optional AISStream key for global AIS coverage remains open with Eddy.
 
+Cesium asset caching, fixed on `bot/t_b5039610` (CoS review cycle 6 ask):
+
+- **Problem (measured on production main `7990779`)** — every file in the
+  21.6 MiB / 392-file Cesium tree (`/cesium/Cesium.js`,
+  `/cesium/Workers/*`) answered `cache-control: public, max-age=0,
+  must-revalidate`, while hashed app chunks (`/assets/*.js`) already carried
+  `max-age=31536000, immutable`. Each page load revalidated up to 392 URLs and
+  re-checked the 6 MB `Cesium.js`; a cold mobile client transferred the full
+  ~22 MiB.
+- **Version-pinned path** — `vite.config.ts` reads the Cesium version from
+  `node_modules/cesium/package.json` (`scripts/cesium-version.mjs`, never a
+  hand-copied literal), copies `node_modules/cesium/Build/Cesium` to
+  `public/cesium/<version>/`, and prunes any other entry under `public/cesium`
+  so a stale tree can never be emitted. `gev/src/cesiumBase.js` holds the
+  `cesiumBasePath()` / `cesiumBaseUrl()` helpers and the build-injected
+  `__GEV_CESIUM_VERSION__` / `__GEV_CESIUM_BASE_URL__` constants. A Cesium
+  upgrade therefore changes every asset URL — an immutable cache can never
+  serve a mixed old/new tree.
+- **Consumers of the base URL** — `window.CESIUM_BASE_URL` in
+  `gev/src/bootCache.js` + `gev/src/main.js`, the boot probe default and stall
+  hint in `gev/src/bootDebugBar.js`, and the document head
+  `<link rel="stylesheet" href=".../Widgets/widgets.css">` in
+  `src/routes/__root.tsx`.
+- **Header** — `vercel.json` `headers` for `/cesium/(.*)` and the Nitro
+  `routeRules` entry `/cesium/<version>/**` both send
+  `Cache-Control: public, max-age=31536000, immutable`; Nitro emits the rule
+  into `.vercel/output/config.json` ahead of the filesystem handle, so the
+  deployed build serves the tree with it (brotli/gzip negotiation unchanged).
+  Dev parity: the Vite middleware in `cesiumAssetsPlugin()` sets the same
+  header for the versioned prefix.
+- **Assertions** — `scripts/api-smoke.mjs` `cesium_static_assets` reads the
+  versioned base from the served `/` document, requests the versioned URLs and
+  requires `max-age` ≥ 604800 on `Cesium.js` (reporting the measured header on
+  failure); `scripts/check-deploy-artifact.mjs` adds
+  `cesium_version_resolved`, `cesium_unversioned_path_absent`,
+  `cesium_immutable_header_route` and `cesium_versioned_document_base`;
+  `scripts/cesium-version-pin.test.mjs` (8 tests) guards the source rules
+  build-free.
+- **Verified on this checkout (built function via `srvx`, `VERCEL=1`)** —
+  `GET /` links
+  `href="/cesium/1.145.0/Widgets/widgets.css"` and `/assets/index-*.js` embeds
+  `/cesium/1.145.0/`; `static/cesium` holds only the `1.145.0` directory
+  (21.6 MiB, 392 files, 110 Workers) and the old `/cesium/Cesium.js` path is
+  **404** on both dev (:8085) and the built function; `config.json` routes[0]
+  is `/cesium/1.145.0/(.*)` →
+  `public, max-age=31536000, immutable`; `npm run check:deploy` 18/18;
+  `npm test` 338 tests, 334 pass, 0 fail, 4 skipped (197 scripts incl. the 8
+  new guards, 86 gev, 55 ts); `npm run typecheck` / `npm run lint` clean;
+  `npm run test:api` vs dev (:8085) **15/15** with
+  `cesium_static_assets` PASS —
+  `cache-control "public, max-age=31536000, immutable"`. Negative proof: the
+  bare `srvx --static` port does not apply `config.json` header routes, so
+  `test:api --url <srvx>` reports `cesium_static_assets FAIL … cache-control
+  null (need max-age>=604800)` — the assertion is real. Production check
+  (`curl -sI https://gods-eye-view-grok.vercel.app/cesium/1.145.0/Cesium.js`
+  → 200 immutable; old path → 404) runs after the PR merges.
+- 3D models under `public/models` and `/assets/*` keep their existing cache
+  behaviour; this change only pins and marks the Cesium tree.
+
 ### Stage 3 — Deploy
 
 Acceptance checks:
@@ -335,8 +420,11 @@ Acceptance checks:
   `.gev-cache/` must be disabled or redirected on Vercel).
 - AISStream (long-lived WebSocket) is not viable in a serverless function —
   either poll a keyless AIS source per request or run the vessel relay elsewhere.
-- Cesium static assets present in the deployed build (`public/cesium` is copied
-  from `node_modules` during build; confirm on Vercel).
+- Cesium static assets present in the deployed build under the version-pinned
+  path (`public/cesium/<cesium-version>/` is copied from `node_modules` during
+  build and served as `/cesium/<cesium-version>/` with
+  `Cache-Control: public, max-age=31536000, immutable`; confirm on Vercel with
+  `curl -sI https://gods-eye-view-grok.vercel.app/cesium/<version>/Cesium.js`).
 - `startup.sh` (hardcoded `/workspace`) either fixed to be repo-relative or
   removed once Vercel is the deployment of record.
 - `npm run check:deploy` passes on the built `.vercel/output` (CI step after
