@@ -198,6 +198,14 @@ let _openskyTtlMs = OPENSKY_CACHE_MS;
 /** @type {number} Epoch-ms before which no upstream fetch is attempted. */
 let _openskyCooldownUntil = 0;
 /**
+ * Epoch-ms before which the OpenSky primary fetch is skipped after a transport
+ * failure (timeout / network error). Distinct from the 429 credit cooldown:
+ * this one is about wall-clock, so the next request goes straight to the
+ * regional fallback instead of stalling another 4.5 s.
+ * @type {number}
+ */
+let _openskyTransportBackoffUntil = 0;
+/**
  * Picks the cache TTL from the remaining daily credit budget.
  * Client polls every 30 s, so tiers ≤30 s cost the same 480 credits/h; the
  * later tiers stretch the day: >2400 → ~3 h of full freshness, then 30 s
@@ -232,6 +240,22 @@ const ADSBLOL_POINT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 // the viewport-scoped adsb.lol source is more honest and keeps local motion
 // current instead of coasting a stale worldwide frame indefinitely.
 const OPENSKY_SOURCE_STALE_MS = 120_000;
+// --- OpenSky serverless time budget (card t_6780f410) ----------------------
+// Vercel functions have a hard wall (10 s default; maxDuration is raised in
+// vite.config.ts) and a Vercel→OpenSky fetch has been measured stalling past
+// it: the un-bounded fetch held the function until the platform killed it,
+// which surfaced as an opaque 502 {"error":"OpenSky proxy error"} after 10 s.
+// Bound the primary fetch, leave room for the adsb.lol regional fallback, skip
+// the primary for a cool-down after a transport failure, and answer a labelled
+// 503 `{degraded:true}` when every source is unavailable.
+const OPENSKY_UPSTREAM_URL = 'https://opensky-network.org/api/states/all?extended=1';
+// OpenSky sits behind a CDN that dislikes anonymous clients; identify the
+// application + operator on every outbound request.
+const OPENSKY_OUTBOUND_USER_AGENT = 'GodsEyeView/0.1 (opensky-proxy; +https://github.com/Kytosyn/gods-eye-view-grok)';
+// 4.5 s primary + 3 s fallback + response stays inside the 10 s function wall.
+const OPENSKY_UPSTREAM_TIMEOUT_MS = clampInt(process.env.GEV_OPENSKY_TIMEOUT_MS, 200, 9000, 4500);
+const ADSBLOL_POINT_TIMEOUT_MS = clampInt(process.env.GEV_ADSBLOL_FALLBACK_TIMEOUT_MS, 100, 8000, 3000);
+const OPENSKY_TRANSPORT_BACKOFF_MS = clampInt(process.env.GEV_OPENSKY_BACKOFF_MS, 1000, 600_000, 60_000);
 // ---------------------------------------------------------------------------
 // Overpass API proxy constants and cache state
 // ---------------------------------------------------------------------------
@@ -2576,6 +2600,7 @@ export async function fetchOverpassPayload(body, maxResponseBytes = OVERPASS_MAX
       const upstream = await fetchImpl(endpoint, {
         method: 'POST',
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/x-www-form-urlencoded',
           'User-Agent': 'gods-eye-view-overpass-proxy/1.0',
         },
@@ -2898,7 +2923,7 @@ async function fetchAdsbLolPointFallback(req) {
 
   const request = coalesceProxyRequest(_adsbLolPointInFlight, cacheKey, async () => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const timeoutId = setTimeout(() => controller.abort(), ADSBLOL_POINT_TIMEOUT_MS);
     try {
       const upstream = await fetch(
         `https://api.adsb.lol/v2/lat/${roundedLat}/lon/${roundedLon}/dist/${ADSBLOL_POINT_RADIUS_NM}`,
@@ -2972,6 +2997,115 @@ function openSkySourceIsStale(sourceEpochMs, now = Date.now()) {
 }
 
 /**
+ * Fetch the worldwide /states/all snapshot under a hard wall-clock bound.
+ * The signal covers both the response headers and the body read, so a stalled
+ * Vercel→OpenSky connection rejects with TimeoutError instead of holding the
+ * serverless function until the platform kills it.
+ *
+ * @param {Record<string,string>} headers
+ * @returns {Promise<{upstream: Response, body: string}>}
+ */
+async function fetchOpenSkyStates(headers) {
+  const upstream = await fetch(OPENSKY_UPSTREAM_URL, {
+    headers,
+    signal: AbortSignal.timeout(OPENSKY_UPSTREAM_TIMEOUT_MS),
+  });
+  const body = await upstream.text();
+  return { upstream, body };
+}
+
+/**
+ * Terminal "aircraft upstream unavailable" responder for /api/opensky.
+ *
+ * Order of preference (honesty first, latency second):
+ *   1. last-good OpenSky snapshot as a STALE 200,
+ *   2. bounded adsb.lol regional snapshot around the request's lat/lon anchor
+ *      (labelled X-Flight-Source: adsb.lol + X-Flight-Coverage),
+ *   3. an explicitly labelled 503 `{degraded:true, …}` with Retry-After —
+ *      never the old opaque 502 `{"error":"OpenSky proxy error"}`.
+ *
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ * @param {{requestedMode:string, usedMode?:string, reason:string, detail?:string, retryAfterSeconds?:number, tryFallback?:boolean}} opts
+ * @returns {Promise<void>}
+ */
+async function respondOpenSkyUnavailable(req, res, {
+  requestedMode,
+  usedMode = 'unavailable',
+  reason,
+  detail,
+  retryAfterSeconds = 30,
+  tryFallback = true,
+}) {
+  if (res.headersSent || res.writableEnded) return;
+  const retryAfter = Math.max(1, Math.round(Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : 30));
+  if (_openskyCacheBody) {
+    const cachedMeta = _openskyCacheMeta || {
+      requestedMode,
+      usedMode: 'unknown',
+      reason: 'cached_stale',
+    };
+    res.writeHead(_openskyCacheStatus || 200, buildOpenSkyHeaders({
+      cacheStatus: 'STALE',
+      requestedMode: cachedMeta.requestedMode || requestedMode,
+      usedMode: cachedMeta.usedMode || 'unknown',
+      reason: `${reason}_serving_stale`,
+      staleSeconds: (Date.now() - _openskyCacheTime) / 1000,
+      retryAfterSeconds: retryAfter,
+    }));
+    res.end(_openskyCacheBody);
+    return;
+  }
+  if (tryFallback && await serveAdsbLolPointFallback(req, res, requestedMode, reason)) return;
+  if (res.headersSent || res.writableEnded) return;
+  const message = detail
+    ? `Aircraft upstream unavailable: ${detail}`
+    : 'Aircraft upstream unavailable';
+  res.writeHead(503, {
+    ...buildOpenSkyHeaders({
+      cacheStatus: 'MISS',
+      requestedMode,
+      usedMode,
+      reason,
+      retryAfterSeconds: retryAfter,
+    }),
+    'Retry-After': String(retryAfter),
+    'X-Flight-Source': 'none',
+    'X-Flight-Degraded': 'upstream-unavailable',
+  });
+  res.end(JSON.stringify({
+    error: message,
+    degraded: true,
+    reason,
+    sources: ['OpenSky Network', 'adsb.lol regional fallback'],
+    retryAfterSeconds: retryAfter,
+  }));
+}
+
+/**
+ * Test hook: clear every module-level OpenSky proxy state (cache, cooldown,
+ * transport backoff, token, adsb.lol regional cache). Tests drive the real
+ * handler in one process, so they must not inherit each other's cache.
+ */
+export function _resetOpenSkyProxyStateForTest() {
+  _openskyToken = null;
+  _openskyTokenExpiry = 0;
+  _openskyTokenPromise = null;
+  _openskyCacheBody = null;
+  _openskyCacheStatus = 0;
+  _openskyCacheTime = 0;
+  _openskyCacheMeta = null;
+  _openskyCacheSourceEpochMs = null;
+  _openskyTtlMs = OPENSKY_CACHE_MS;
+  _openskyCooldownUntil = 0;
+  _openskyTransportBackoffUntil = 0;
+  _openskyAuthWarned = false;
+  _openskyAuthModeWarned = false;
+  _adsbLolPointCache.clear();
+  _adsbLolPointInFlight.clear();
+}
+
+/**
  * Vite plugin: OpenSky Network proxy with multi-mode auth and response caching.
  *
  * Supports four auth modes controlled by OPENSKY_AUTH_MODE env:
@@ -2997,10 +3131,12 @@ function openSkyProxy() {
           const requestedMode = normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE);
           const now = Date.now();
           const inCooldown = now < _openskyCooldownUntil;
-          // Fresh-enough cache (adaptive TTL) OR any cache during a 429
-          // cooldown: serve it without touching upstream. Stale-during-cooldown
+          const inTransportBackoff = now < _openskyTransportBackoffUntil;
+          // Fresh-enough cache (adaptive TTL), any cache during a 429 cooldown,
+          // or any cache while the primary is backing off after a transport
+          // failure: serve it without touching upstream. Stale-during-cooldown
           // is deliberate (credit governor): last-good planes beat a dead layer.
-          if (_openskyCacheBody && (now - _openskyCacheTime < _openskyTtlMs || inCooldown)) {
+          if (_openskyCacheBody && (now - _openskyCacheTime < _openskyTtlMs || inCooldown || inTransportBackoff)) {
             if (
               openSkySourceIsStale(_openskyCacheSourceEpochMs, now)
               && await serveAdsbLolPointFallback(
@@ -3018,15 +3154,20 @@ function openSkyProxy() {
               reason: 'cached',
             };
             const isStale = now - _openskyCacheTime >= _openskyTtlMs;
+            const staleReason = inCooldown
+              ? 'rate_limited_serving_stale'
+              : (inTransportBackoff ? 'upstream_backoff_serving_stale' : (cachedMeta.reason || 'cached'));
             res.writeHead(
               _openskyCacheStatus || 200,
               buildOpenSkyHeaders({
                 cacheStatus: isStale ? 'STALE' : 'HIT',
                 requestedMode: cachedMeta.requestedMode || requestedMode,
                 usedMode: cachedMeta.usedMode || 'unknown',
-                reason: isStale ? 'rate_limited_serving_stale' : (cachedMeta.reason || 'cached'),
+                reason: isStale ? staleReason : (cachedMeta.reason || 'cached'),
                 staleSeconds: isStale ? (now - _openskyCacheTime) / 1000 : undefined,
-                retryAfterSeconds: inCooldown ? (_openskyCooldownUntil - now) / 1000 : undefined,
+                retryAfterSeconds: inCooldown
+                  ? (_openskyCooldownUntil - now) / 1000
+                  : (inTransportBackoff ? (_openskyTransportBackoffUntil - now) / 1000 : undefined),
               })
             );
             res.end(_openskyCacheBody);
@@ -3047,11 +3188,27 @@ function openSkyProxy() {
             res.end(JSON.stringify({ error: 'OpenSky rate limited; proxy cooling down.' }));
             return;
           }
+          // Backing off after a transport failure (timeout / network error) with
+          // nothing cached: skip the primary that just burned the wall, serve
+          // the labelled regional snapshot or the labelled degraded 503.
+          if (inTransportBackoff) {
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode: 'none',
+              reason: 'upstream_backoff',
+              detail: 'OpenSky Network is backing off after a failed fetch and the adsb.lol regional fallback is unavailable',
+              retryAfterSeconds: (_openskyTransportBackoffUntil - now) / 1000,
+            });
+            return;
+          }
 
           const basicUser = process.env.OPENSKY_USERNAME || '';
           const basicPass = process.env.OPENSKY_PASSWORD || '';
           const hasBasicCreds = Boolean(basicUser && basicPass);
-          const headers = { 'Accept': 'application/json' };
+          const headers = {
+            Accept: 'application/json',
+            'User-Agent': OPENSKY_OUTBOUND_USER_AGENT,
+          };
           let usedMode = 'anon';
           let reason = 'forced_anonymous';
 
@@ -3087,24 +3244,51 @@ function openSkyProxy() {
             }
           }
 
-          let upstream = await fetch('https://opensky-network.org/api/states/all?extended=1', { headers });
-          // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials
-          if (
-            (upstream.status === 401 || upstream.status === 403) &&
-            requestedMode === 'auto' &&
-            usedMode === 'oauth' &&
-            hasBasicCreds
-          ) {
-            const retryHeaders = {
-              Accept: 'application/json',
-              Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
-            };
-            upstream = await fetch('https://opensky-network.org/api/states/all?extended=1', { headers: retryHeaders });
-            usedMode = 'basic';
-            reason = 'oauth_rejected_fallback_basic';
+          let upstream;
+          let body;
+          try {
+            ({ upstream, body } = await fetchOpenSkyStates(headers));
+            // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials
+            if (
+              (upstream.status === 401 || upstream.status === 403) &&
+              requestedMode === 'auto' &&
+              usedMode === 'oauth' &&
+              hasBasicCreds
+            ) {
+              const retryHeaders = {
+                Accept: 'application/json',
+                'User-Agent': OPENSKY_OUTBOUND_USER_AGENT,
+                Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
+              };
+              ({ upstream, body } = await fetchOpenSkyStates(retryHeaders));
+              usedMode = 'basic';
+              reason = 'oauth_rejected_fallback_basic';
+            }
+          } catch (error) {
+            // Bounded fetch failed: timeout (Vercel→OpenSky stall) or network
+            // error. Back off the primary so the next request is not stalled
+            // again, then answer from cache / the adsb.lol regional fallback /
+            // a labelled degraded 503 instead of the old opaque 502.
+            const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+            const transportReason = timedOut ? 'upstream_timeout' : 'upstream_fetch_failed';
+            const timeoutLabel = `${Math.round(OPENSKY_UPSTREAM_TIMEOUT_MS / 100) / 10} s`;
+            const detail = timedOut
+              ? `OpenSky Network did not answer within ${timeoutLabel} and the adsb.lol regional fallback is unavailable`
+              : `OpenSky Network fetch failed (${error?.message || error}) and the adsb.lol regional fallback is unavailable`;
+            console.warn('[OpenSky Proxy]', timedOut
+              ? `upstream timeout after ${OPENSKY_UPSTREAM_TIMEOUT_MS} ms`
+              : (error?.message || error));
+            _openskyTransportBackoffUntil = Date.now() + OPENSKY_TRANSPORT_BACKOFF_MS;
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode,
+              reason: transportReason,
+              detail,
+              retryAfterSeconds: OPENSKY_TRANSPORT_BACKOFF_MS / 1000,
+            });
+            return;
           }
 
-          let body = await upstream.text();
           const sourceEpochMs = upstream.ok ? openSkySourceEpochMs(body) : null;
           if (
             upstream.ok
@@ -3193,6 +3377,19 @@ function openSkyProxy() {
               });
               reason = 'auth_required';
             }
+          } else if (!upstream.ok && upstream.status !== 429) {
+            // Upstream 5xx (or another non-2xx that is not auth / rate-limit):
+            // an honest labelled degraded 503 beats forwarding OpenSky's opaque
+            // error page. The regional fallback was just attempted above.
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode,
+              reason: `opensky_http_${upstream.status}`,
+              detail: `OpenSky Network returned HTTP ${upstream.status} and the adsb.lol regional fallback is unavailable`,
+              retryAfterSeconds: 30,
+              tryFallback: false,
+            });
+            return;
           }
 
           // Refine the reason string to reflect the actual outcome
@@ -3222,6 +3419,7 @@ function openSkyProxy() {
             const remaining = Number(upstream.headers.get('x-rate-limit-remaining'));
             _openskyTtlMs = openskyAdaptiveTtlMs(remaining);
             _openskyCooldownUntil = 0;
+            _openskyTransportBackoffUntil = 0;
           }
 
           res.writeHead(
@@ -3235,37 +3433,15 @@ function openSkyProxy() {
           );
           res.end(body);
         } catch (e) {
-          console.error('[OpenSky Proxy]', e.message);
-          if (_openskyCacheBody) {
-            const cachedMeta = _openskyCacheMeta || {
-              requestedMode: normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE),
-              usedMode: 'unknown',
-              reason: 'cached_stale',
-            };
-            res.writeHead(
-              _openskyCacheStatus || 200,
-              buildOpenSkyHeaders({
-                cacheStatus: 'STALE',
-                requestedMode: cachedMeta.requestedMode || OPENSKY_AUTH_MODE_DEFAULT,
-                usedMode: cachedMeta.usedMode || 'unknown',
-                reason: cachedMeta.reason || 'cached_stale',
-              })
-            );
-            res.end(_openskyCacheBody);
-            return;
-          }
+          console.error('[OpenSky Proxy]', e?.message || e);
           const requestedMode = normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE);
-          if (await serveAdsbLolPointFallback(req, res, requestedMode, 'opensky_proxy_error_regional_fallback')) return;
-          res.writeHead(
-            502,
-            buildOpenSkyHeaders({
-              cacheStatus: 'MISS',
-              requestedMode,
-              usedMode: 'error',
-              reason: 'proxy_error',
-            })
-          );
-          res.end(JSON.stringify({ error: 'OpenSky proxy error' }));
+          await respondOpenSkyUnavailable(req, res, {
+            requestedMode,
+            usedMode: 'error',
+            reason: 'proxy_error',
+            detail: `proxy error (${e?.message || e}) and the adsb.lol regional fallback is unavailable`,
+            retryAfterSeconds: 30,
+          });
         }
       });
     },
