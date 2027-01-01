@@ -23,6 +23,14 @@
  *          the `#community-btn` GitHub link is served from the client chunk the
  *          document references (the GEV shell is client rendered, so the anchor
  *          lives in `/assets/*.js`, not the SSR HTML),
+ *        - `GET /` carries a valid, complete Open Graph identity: `og:type`
+ *          `website` (never `x:game`), `og:url` + `og:image` (and
+ *          `twitter:image`) on the canonical production origin
+ *          `https://gods-eye-view-grok.vercel.app/`, `og:site_name`, and
+ *          `og:description` equal to the document meta description —
+ *          `GET /og.jpg` → 200 `image/jpeg`,
+ *        - `GET /robots.txt` → 200 `text/plain` with `User-agent: *` /
+ *          `Allow: /`, and the same file is in the built `static/` output,
  *        - `GET /api/geocode` (no `q`) → 400 JSON,
  *        - `POST /api/geocode` → 405 JSON,
  *        - `GET /api/firms` keyless → 200 JSON with `keyRequired: true`,
@@ -52,6 +60,9 @@ const CESIUM_JS_MIN_BYTES = 1_000_000;
 const ENTRY_MIN_BYTES = 4096;
 const COMMUNITY_URL = "https://github.com/Kytosyn/gods-eye-view-grok";
 const TITLE = "God's Eye View";
+const CANONICAL_URL = "https://gods-eye-view-grok.vercel.app/";
+const CANONICAL_ORIGIN = "https://gods-eye-view-grok.vercel.app";
+const OG_CARD_URL = `${CANONICAL_ORIGIN}/og.jpg`;
 
 function parseArgs(argv) {
   const args = { out: DEFAULT_OUT, error: null };
@@ -196,6 +207,18 @@ function htmlTitle(html) {
   return match ? decodeHtmlEntities(match[1]).trim() : null;
 }
 
+/** Content of the first `<meta name|property="<key>">` tag, entity-decoded; null when absent. */
+function metaTagContent(html, key) {
+  const tags = String(html ?? "").match(/<meta\b[^>]*>/gi) ?? [];
+  for (const tag of tags) {
+    const attrs = [...tag.matchAll(/\b(?:name|property)\s*=\s*"([^"]*)"/gi)];
+    if (!attrs.some((attr) => attr[1] === key)) continue;
+    const content = /\bcontent\s*=\s*"([^"]*)"/i.exec(tag);
+    return content ? decodeHtmlEntities(content[1]).trim() : null;
+  }
+  return null;
+}
+
 /** The `VERCEL=1` serverless cache root as the app resolves it (must be outside the checkout). */
 async function serverlessCacheRoot() {
   try {
@@ -253,6 +276,9 @@ function bootFunction(outputRoot) {
   // even on a developer machine that has a cache dir or FIRMS key exported.
   delete env.GEV_CACHE_DIR;
   delete env.FIRMS_MAP_KEY;
+  // The OG share-image origin must come from the baked canonical site URL, not
+  // whatever deploy hostname the shell running the check happens to export.
+  delete env.VITE_PUBLIC_HOSTNAME;
   const child = spawn(
     command,
     [
@@ -565,6 +591,91 @@ async function main() {
           hasMount ? ", #gev-mount present" : ", #gev-mount MISSING"
         }`,
         measured: { status: r.status, title, bytes: r.text.length },
+      };
+    });
+
+    await runCheck("app_og_type_website", async () => {
+      if (!baseUrl) return notBooted;
+      const doc = await request(baseUrl, "/");
+      const ogType = metaTagContent(doc.text, "og:type");
+      const legacy = /property="og:type"[^>]*x:game/i.test(doc.text);
+      const ok = doc.status === 200 && ogType === "website" && !legacy;
+      return {
+        ok,
+        detail: `og:type ${JSON.stringify(ogType)}${
+          legacy ? " — legacy x:game type also present (not a valid Open Graph type)" : ""
+        }`,
+        measured: { status: doc.status, ogType },
+      };
+    });
+
+    await runCheck("app_og_image_url", async () => {
+      if (!baseUrl) return notBooted;
+      const doc = await request(baseUrl, "/");
+      const ogImage = metaTagContent(doc.text, "og:image");
+      const twitterImage = metaTagContent(doc.text, "twitter:image");
+      const card = await request(baseUrl, "/og.jpg");
+      const served = card.status === 200 && card.contentType.includes("image/jpeg") && card.text.length > 1000;
+      const ok = ogImage === OG_CARD_URL && twitterImage === OG_CARD_URL && served;
+      return {
+        ok,
+        detail: `og:image ${JSON.stringify(ogImage)}, twitter:image ${JSON.stringify(
+          twitterImage,
+        )}; GET /og.jpg ${card.status} ${card.contentType.split(";")[0]} ${card.text.length} B`,
+        measured: { ogImage, twitterImage, cardStatus: card.status },
+      };
+    });
+
+    await runCheck("app_og_url_site_name_description", async () => {
+      if (!baseUrl) return notBooted;
+      const doc = await request(baseUrl, "/");
+      const ogUrl = metaTagContent(doc.text, "og:url");
+      const siteName = metaTagContent(doc.text, "og:site_name");
+      const ogDescription = metaTagContent(doc.text, "og:description");
+      const metaDescription = metaTagContent(doc.text, "description");
+      const twitterTitle = metaTagContent(doc.text, "twitter:title");
+      const twitterDescription = metaTagContent(doc.text, "twitter:description");
+      const ok =
+        ogUrl === CANONICAL_URL &&
+        siteName === TITLE &&
+        Boolean(ogDescription) &&
+        ogDescription === metaDescription &&
+        twitterTitle === TITLE &&
+        twitterDescription === ogDescription;
+      return {
+        ok,
+        detail: `og:url ${JSON.stringify(ogUrl)}, og:site_name ${JSON.stringify(
+          siteName,
+        )}, og:description ${ogDescription === metaDescription ? "equals the document meta description" : `${
+          JSON.stringify(ogDescription)
+        } vs meta ${JSON.stringify(metaDescription)}`}`,
+        measured: { ogUrl, siteName, hasDescription: Boolean(ogDescription) },
+      };
+    });
+
+    await runCheck("robots_txt_static_output", () => {
+      const file = join(outputRoot, "static/robots.txt");
+      const st = statOrNull(file);
+      if (!st || !st.isFile()) {
+        return { ok: false, detail: `missing ${displayPath(file)} — public/robots.txt is not in the built static output` };
+      }
+      const text = readFileSync(file, "utf8");
+      const ok = /^\s*User-agent:\s*\*\s*$/im.test(text) && /^\s*Allow:\s*\/\s*$/im.test(text);
+      return {
+        ok,
+        detail: `static/robots.txt ${st.size} B: ${text.trim().replace(/\s+/g, " | ")}`,
+        measured: { bytes: st.size },
+      };
+    });
+
+    await runCheck("robots_txt_served", async () => {
+      if (!baseUrl) return notBooted;
+      const r = await request(baseUrl, "/robots.txt");
+      const ok = r.status === 200 && r.contentType.includes("text/plain") && /^\s*User-agent:\s*\*\s*$/im.test(r.text);
+      return {
+        ok,
+        detail: `status ${r.status} ${r.contentType.split(";")[0]}, body ${JSON.stringify(r.text.trim())}`,
+        measured: { status: r.status, contentType: r.contentType.split(";")[0] },
       };
     });
 

@@ -9,7 +9,11 @@ open-source-intelligence globe with open community, open search across public
 web information, satellite view, public aircraft tracking, and tanker/ship
 tracking. Public data sources only. Repo: `Kytosyn/gods-eye-view-grok` (public).
 
-Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
+Upstream: God's Eye View by Bilawal Sidhu, MIT. The root `LICENSE` (mirrored in
+`gev/LICENSE`) keeps the upstream copyright line and adds the Kytosyn
+Technologies rebuild attribution (`Portions Copyright (c) 2027 Kytosyn
+Technologies`); it also carries the third-party data/asset note (TeleGeography
+CC BY-NC-SA, OSM ODbL, FIRMS CC0, 3D models).
 
 ## What the repo is today
 
@@ -431,6 +435,65 @@ Acceptance checks:
   `npm run build`) — config routes, Cesium bundle ≥ 20 MiB, SSR entrypoint, and
   the `GET /` + `/api/geocode` + `/api/firms` contract on the booted function
   with no runtime writes to the checkout or deployment tree.
+- Every keyless upstream proxy mount is rate limited (CoS review cycle 2,
+  card `t_ad7a76e6`) — see the table below.
+
+#### Keyless proxy rate limits (card `t_ad7a76e6`)
+
+`gev/src/data/keylessProxyGuard.js` holds `KEYLESS_PROXY_LIMITS` and
+`guardKeylessProxy(mount, req, res, limiter)` (re-exported from
+`gev/vite.config.js`), built on the same `makeRateLimiter` as the geocode /
+Overpass / route proxies. Each mount is a fixed 60 s window: `max` requests per
+viewer, `globalMax` across all viewers so one host cannot starve the rest. The
+bucket key is `clientKey(req)` (`gev/src/data/proxyHttp.js`), which is
+deployment-aware: on a deployed Vercel function (`VERCEL` set) it is the client
+IP the platform writes at the edge — `x-vercel-forwarded-for`, then
+`x-real-ip`, both overwritten by Vercel at its edge so a client cannot supply
+them — because the socket peer there is the shared Vercel edge address for
+every viewer, not the viewer. Everywhere else (Vite dev/preview, tests) the
+socket peer address is the key, exactly as before, and `x-forwarded-for` is
+never read (generic client-supplied header, and its left-most entry is
+whatever the caller sent). With no usable platform header on Vercel the key
+falls back to the socket address rather than a shared constant. Over-limit →
+HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`
+(the `/api/geocode` shape); under-limit behaviour and cache headers
+(`X-OpenSky-Cache`, `x-tle-cache`, `X-ADS-B-Cache`, `X-GEV-Cache`) are
+unchanged. On Vercel all invocations share the project's egress IPs, so these
+limits protect the upstream quotas (OpenSky anonymous credits, CelesTrak GP
+update window, adsb.lol, Digitraffic AIS, Re:Earth, GBFS, CCTV, Launch Library
+2) for every viewer.
+
+| Mount | Per viewer / 60 s | Global / 60 s | Upstream |
+|---|---|---|---|
+| `/api/opensky` | 60 | 180 | OpenSky `/states/all` (proxy credit governor still applies) |
+| `/api/celestrak` | 60 | 300 | CelesTrak `gp.php` (6 h cache; update window respected) |
+| `/api/launches` | 60 | 180 | Launch Library 2 |
+| `/api/adsblol/mil` | 60 | 180 | adsb.lol `/v2/mil` |
+| `/api/adsbdb` | 60 | 180 | adsbdb.com callsign/aircraft lookups |
+| `/api/ais-live` | 60 | 180 | keyless Digitraffic AIS (or AISStream when keyed) |
+| `/api/terrain/heights` | 120 | 400 | Re:Earth point-height lookups |
+| `/api/gbfs` | 60 | 180 | allowlisted GBFS feeds |
+| `/api/cctv` | 60 | 180 | Caltrans / Austin / TfL camera sources + frames |
+| `/api/opensky-track` | 60 | 180 | OpenSky `/tracks/all` (same credit bucket as `/api/opensky`) |
+| `/api/adsblol/trace` | 60 | 180 | adsb.lol trace (same upstream as `/api/adsblol/mil`) |
+
+The two track-backfill mounts are not in the original 9-mount ask but hit the
+same credit-limited upstreams, so they carry the same limits rather than being
+a bypass. CelesTrak is 60/min rather than the suggested 120/min (globalMax 300
+keeps the suggested 5:1 ratio): a cold browser load fetches the six groups once
+and the proxy caches them for 6 h, so 60/min is still generous, and it keeps
+the 65-request acceptance loop (`seq 1 65`) tripping 429 at request 61. Tests:
+`gev/src/data/keylessProxyGuard.test.mjs` (18 deterministic
+tests — table, guard 429 shape, `globalMax` backstop, HTTP-level proof
+against the real collected handlers for `/api/opensky`, `/api/celestrak`,
+`/api/ais-live` plus every other listed mount, and the deployment-aware key:
+`VERCEL=1` puts two viewers with different `x-real-ip` in different buckets
+(viewer A's 61st → 429, viewer B still 200), gives 70 distinct viewers 70
+buckets on one peer socket, keeps a viewer rotating `x-forwarded-for` in one
+bucket, and leaves `VERCEL` unset identical to the socket-key behaviour).
+Still unthrottled and out of this table: `/api/radio`
+(radio-browser.info directory) and `/api/tomtom` (keyless, already under its
+own daily budget governor).
 
 ### Stage 4 — Docs
 
@@ -532,14 +595,15 @@ summary supplies them for the top 3 rows.
 
 ## Current gaps (as of 2027-01-01)
 
-1. **No README, no docs/, no root LICENSE, no CI.** `gev/LICENSE` is the only
-   licence text; code comments cite `docs/DATA_SOURCES.md`,
-   `docs/pre-ship-audit-2026-07-01.md` and others that are not in this repo.
-2. **`npm test` fails on a clean clone (16/195).** Failures are all tests that
-   expect sandbox-only files not committed here: `.grok/app-env.json`,
-   `.grok/skills/og/references`, and template/agent-doc checks
-   (`scripts/*.test.mjs`). Tests also pin template-shipped behaviour this app
-   has replaced.
+1. **Docs (CoS review cycle 7, card `t_1c391c47`).** Root `README.md`,
+   `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` added; stale `docs/*.md`
+   pointers in code comments removed. Root `LICENSE` is in PR #17; CI
+   (`.github/workflows/ci.yml`) is in the repo. `docs/superpowers/…` and
+   `docs/plans/…` design-note paths cited in a few comments are upstream design
+   notes and are not shipped in this repo.
+2. ~~**`npm test` fails on a clean clone (16/195).**~~ **Fixed in Stage 2** —
+   green on a clean clone: 338 tests, 332 pass, 0 fail, 6 skipped before a
+   build (4 after `npm run build`).
 3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
    (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
    geocode and voice reverse-geocode fall back to it when no Google key is set.

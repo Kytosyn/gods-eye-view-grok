@@ -10,13 +10,20 @@ import {
   APP_NAME,
   APP_THEME_COLOR,
   MANIFEST_PATH,
+  OG_DEFAULT_TYPE,
+  canonicalOgOrigin,
+  canonicalSiteUrl,
   createHeadInjector,
+  descriptionFromDocument,
   injectPwaHead,
   isDocumentPath,
   publicAppHost,
   pwaHeadTags,
   renderWebManifest,
   resolveOgCardAsset,
+  resolveOgDescription,
+  resolveOgType,
+  resolveOgSiteName,
   snapshotOgIdentity,
   xCreatorHeadTags,
 } from "./pwa-chrome-shared.mjs";
@@ -177,7 +184,9 @@ test("baked identity does not need a workspace filesystem", () => {
     site: { title: "Pixel Nova", type: "x:game", card: "custom" },
   });
   assert.match(out, /property="og:title" content="Pixel Nova"/);
-  assert.match(out, /property="og:type" content="x:game"/);
+  // x:game is not a valid Open Graph type: it normalises to website.
+  assert.match(out, /property="og:type" content="website"/);
+  assert.doesNotMatch(out, /property="og:type" content="x:game"/);
   assert.match(out, /property="og:image" content="https:\/\/gev\.example\.com\/og\.jpg"/);
 });
 
@@ -248,12 +257,13 @@ test("snapshotOgIdentity stamps banner from public/x-banner.jpg", () => {
   assert.equal(site.banner, "/x-banner.jpg");
 });
 
-test("this repo bakes its own share card and title", () => {
+test("this repo bakes its own share card, title and canonical URL", () => {
   const { site } = snapshotOgIdentity(TEMPLATE_ROOT);
   assert.equal(site.title, APP_NAME);
   assert.equal(site.card, "custom");
   assert.equal(site.image, "/og.jpg");
-  assert.equal(site.type, "x:game");
+  assert.equal(site.type, "website");
+  assert.equal(site.url, "https://gods-eye-view-grok.vercel.app/");
 });
 
 test("emits x:game:image for a public host when site.banner is set", () => {
@@ -443,4 +453,148 @@ test("root document links the product manifest and icon", () => {
   assert.match(root, /rel: "manifest", href: "\/manifest\.webmanifest"/);
   assert.match(root, /rel: "apple-touch-icon", href: "\/icon-180\.png"/);
   assert.doesNotMatch(root, SANDBOX_CHROME_RE);
+});
+
+// --- canonical OG identity (CoS review cycle 6) ---------------------------
+
+test("resolveOgType normalises to a valid Open Graph type", () => {
+  assert.equal(OG_DEFAULT_TYPE, "website");
+  assert.equal(resolveOgType({}), "website");
+  assert.equal(resolveOgType({ type: "website" }), "website");
+  assert.equal(resolveOgType({ type: "Article" }), "article");
+  assert.equal(resolveOgType({ type: "x:game" }), "website");
+  assert.equal(resolveOgType({ type: "profile" }), "website");
+});
+
+test("canonicalSiteUrl accepts an absolute public URL and rejects junk", () => {
+  assert.equal(
+    canonicalSiteUrl({ url: "https://gods-eye-view-grok.vercel.app/" }),
+    "https://gods-eye-view-grok.vercel.app/",
+  );
+  assert.equal(canonicalSiteUrl({ url: "https://example.com" }), "https://example.com/");
+  assert.equal(canonicalSiteUrl({ url: "https://example.com/app" }), "https://example.com/app");
+  assert.equal(
+    canonicalOgOrigin({ url: "https://gods-eye-view-grok.vercel.app/" }),
+    "https://gods-eye-view-grok.vercel.app",
+  );
+  assert.equal(canonicalSiteUrl({}), "");
+  assert.equal(canonicalSiteUrl({ url: "/relative" }), "");
+  assert.equal(canonicalSiteUrl({ url: "javascript:alert(1)" }), "");
+  assert.equal(canonicalSiteUrl({ url: "http://127.0.0.1:8080/" }), "");
+  assert.equal(canonicalSiteUrl({ url: "ftp://example.com/" }), "");
+  assert.equal(canonicalOgOrigin({}), "");
+});
+
+test("descriptionFromDocument unescapes the meta description and ignores other metas", () => {
+  assert.equal(
+    descriptionFromDocument(
+      '<meta name="viewport" content="width=device-width"><meta name="description" content="Cats &amp; &quot;dogs&quot;">',
+    ),
+    'Cats & "dogs"',
+  );
+  assert.equal(descriptionFromDocument("<meta name=\"description\" content='single quoted'>"), "single quoted");
+  assert.equal(descriptionFromDocument("<html><head><title>x</title></head></html>"), "");
+});
+
+test("resolveOgDescription prefers site.description, then the document meta", () => {
+  assert.equal(resolveOgDescription({ description: "Site" }, "Doc"), "Site");
+  assert.equal(resolveOgDescription({}, "Doc"), "Doc");
+  assert.equal(resolveOgDescription({}, ""), "");
+});
+
+test("resolveOgSiteName falls back to the product name", () => {
+  assert.equal(resolveOgSiteName({}, "Demo"), "Demo");
+  assert.equal(resolveOgSiteName({ siteName: "Pixel Nova" }, "Demo"), "Pixel Nova");
+  assert.equal(resolveOgSiteName({}), APP_NAME);
+});
+
+test("canonical url drives og:url and the og:image origin on Vercel system hosts", () => {
+  const prev = process.env.VITE_PUBLIC_HOSTNAME;
+  delete process.env.VITE_PUBLIC_HOSTNAME;
+  try {
+    const out = inject("<html><head><title>God's Eye View</title></head></html>", {
+      host: "01a020b6-803a-71a2-bb47-e2bec57eb9a2-662k8x1l1-xai-org.vercel.app",
+      cwd: EMPTY_CWD,
+      site: {
+        title: "God's Eye View",
+        type: "website",
+        url: "https://gods-eye-view-grok.vercel.app/",
+        card: "custom",
+        image: "/og.jpg",
+      },
+    });
+    assert.match(out, /property="og:type" content="website"/);
+    assert.match(out, /property="og:url" content="https:\/\/gods-eye-view-grok\.vercel\.app\/"/);
+    assert.match(out, /property="og:site_name" content="God&#39;s Eye View"/);
+    assert.match(out, /name="twitter:title" content="God&#39;s Eye View"/);
+    assert.match(out, /property="og:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+    assert.match(out, /name="twitter:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+    assert.equal(out.split('property="og:image"').length - 1, 1);
+    assert.doesNotMatch(out, /662k8x1l1/);
+  } finally {
+    if (prev === undefined) delete process.env.VITE_PUBLIC_HOSTNAME;
+    else process.env.VITE_PUBLIC_HOSTNAME = prev;
+  }
+});
+
+test("a public request host beats the canonical URL for og:image, canonical keeps og:url", () => {
+  const prev = process.env.VITE_PUBLIC_HOSTNAME;
+  delete process.env.VITE_PUBLIC_HOSTNAME;
+  try {
+    const out = inject("<html><head></head></html>", {
+      host: "gev.example.com",
+      cwd: EMPTY_CWD,
+      site: {
+        title: "God's Eye View",
+        type: "website",
+        url: "https://gods-eye-view-grok.vercel.app/",
+        card: "custom",
+        image: "/og.jpg",
+      },
+    });
+    assert.match(out, /property="og:image" content="https:\/\/gev\.example\.com\/og\.jpg"/);
+    assert.match(out, /property="og:url" content="https:\/\/gods-eye-view-grok\.vercel\.app\/"/);
+  } finally {
+    if (prev === undefined) delete process.env.VITE_PUBLIC_HOSTNAME;
+    else process.env.VITE_PUBLIC_HOSTNAME = prev;
+  }
+});
+
+test("og:description and twitter:description reuse the document meta description", () => {
+  const html =
+    '<html><head><title>God\'s Eye View</title><meta name="description" content="A spy-satellite simulator — live aircraft &amp; ships."></head></html>';
+  const out = inject(html);
+  assert.match(out, /property="og:description" content="A spy-satellite simulator — live aircraft &amp; ships\."/);
+  assert.match(out, /name="twitter:description" content="A spy-satellite simulator — live aircraft &amp; ships\."/);
+  assert.equal(out.split('property="og:description"').length - 1, 1);
+  assert.equal(inject(out), out, "injecting twice must not duplicate or drift the share metas");
+});
+
+test("the repo's own document head carries the full canonical share identity", () => {
+  const prev = process.env.VITE_PUBLIC_HOSTNAME;
+  delete process.env.VITE_PUBLIC_HOSTNAME;
+  try {
+    const description =
+      "A spy-satellite simulator in the browser — live aircraft, ships, satellites, and public cameras on a photorealistic 3D globe.";
+    const out = injectPwaHead(
+      `<html><head><title>God&#39;s Eye View</title><meta name="description" content="${description}"></head></html>`,
+      {
+        cwd: TEMPLATE_ROOT,
+        host: "gods-eye-view-grok.vercel.app",
+        site: snapshotOgIdentity(TEMPLATE_ROOT).site,
+      },
+    );
+    assert.match(out, /property="og:type" content="website"/);
+    assert.doesNotMatch(out, /property="og:type" content="x:game"/);
+    assert.match(out, /property="og:url" content="https:\/\/gods-eye-view-grok\.vercel\.app\/"/);
+    assert.match(out, /property="og:site_name" content="God&#39;s Eye View"/);
+    assert.match(out, /property="og:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+    assert.match(out, /name="twitter:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+    assert.ok(out.includes(`property="og:description" content="${description}"`));
+    assert.ok(out.includes(`name="twitter:description" content="${description}"`));
+    assert.doesNotMatch(out, /x:game:image/);
+  } finally {
+    if (prev === undefined) delete process.env.VITE_PUBLIC_HOSTNAME;
+    else process.env.VITE_PUBLIC_HOSTNAME = prev;
+  }
 });

@@ -1,6 +1,7 @@
 MIT License
 
 Copyright (c) 2026 Bilawal Sidhu
+Portions Copyright (c) 2027 Kytosyn Technologies
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -25,12 +26,12 @@ SOFTWARE.
 NOTE ON THIRD-PARTY DATA AND ASSETS — THE MIT LICENSE ABOVE COVERS THE SOURCE
 CODE ONLY.
 
-The datasets bundled under src/data/local_data/, and all data fetched from
+The datasets bundled under gev/src/data/local_data/, and all data fetched from
 third-party providers at runtime, are owned by their respective sources and
 are NOT licensed under MIT. They are included/visualized for convenience and
 remain subject to their own licenses and terms. Notably:
 
-  - TeleGeography Submarine Cable Map (src/data/local_data/
+  - TeleGeography Submarine Cable Map (gev/src/data/local_data/
     telegeography_submarine_cables/): CC BY-NC-SA 3.0 — NonCommercial +
     ShareAlike. NOT for commercial use. If you use this project commercially,
     remove these files or obtain a commercial license from TeleGeography.
@@ -45,8 +46,9 @@ provider's terms; some (e.g. Google Maps, OpenSky) restrict commercial use
 and require you to supply your own credentials.
 
 In short: the MIT grant does not extend to any third-party data. See
-DATA_SOURCES.md for the full per-source license + attribution summary, and
-remove any dataset whose terms don't fit your use.
+gev/src/data/dataCredits.js and the planned docs/DATA_SOURCES.md
+(docs/ROADMAP.md, Stage 4) for the per-source license + attribution summary,
+and remove any dataset whose terms don't fit your use.
 
 The 3D models under public/models/ are also third-party works and are NOT
 licensed under MIT. They remain under their individual licenses. See

@@ -52,6 +52,7 @@ test("static output carries no sandbox chrome directory", { skip: !HAS_BUILD && 
   const names = readdirSync(STATIC);
   assert.ok(names.includes("icon-180.png"), "product icon is shipped to static output");
   assert.ok(names.includes("icon-512.png"), "product icon is shipped to static output");
+  assert.ok(names.includes("robots.txt"), "robots.txt is shipped to static output");
   // The manifest is dynamic (middleware), never a stale static file.
   assert.equal(names.includes("manifest.webmanifest"), false);
 });
@@ -85,9 +86,24 @@ test(
       assert.match(html, /<link rel="apple-touch-icon" href="\/icon-180\.png"\/>/);
       assert.match(html, /property="og:title" content="God&#39;s Eye View"/);
       assert.match(html, /name="twitter:card" content="summary_large_image"/);
+      // Canonical Open Graph identity (CoS review cycle 6): valid og:type and
+      // absolute share URLs on the production origin even though the request
+      // Host is 127.0.0.1 (the baked site.url supplies the origin).
+      assert.match(html, /property="og:type" content="website"/);
+      assert.doesNotMatch(html, /property="og:type" content="x:game"/);
+      assert.match(html, /property="og:url" content="https:\/\/gods-eye-view-grok\.vercel\.app\/"/);
+      assert.match(html, /property="og:site_name" content="God&#39;s Eye View"/);
+      assert.match(html, /property="og:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+      assert.match(html, /name="twitter:image" content="https:\/\/gods-eye-view-grok\.vercel\.app\/og\.jpg"/);
+      assert.match(html, /property="og:description" content="[^"]+"/);
       // Head chrome is injected once, not duplicated by the middleware.
       assert.equal(html.split('rel="manifest"').length - 1, 1);
       assert.equal(html.split('property="og:title"').length - 1, 1);
+
+      const robotsRes = await fetch(`${base}/robots.txt`);
+      assert.equal(robotsRes.status, 200);
+      assert.match(String(robotsRes.headers.get("content-type")), /text\/plain/);
+      assert.match(await robotsRes.text(), /User-agent: \*/);
 
       const manifestRes = await fetch(`${base}/manifest.webmanifest`);
       assert.equal(manifestRes.status, 200);
