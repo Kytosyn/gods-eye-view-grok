@@ -1,0 +1,72 @@
+name: Bug report
+description: Report something broken, wrong or missing on the globe or an /api endpoint.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Do not paste API keys, tokens or `.env` contents here.
+        For a suspected vulnerability, do not open a public issue: use GitHub's private vulnerability reporting (Security tab → "Report a vulnerability", https://github.com/Kytosyn/gods-eye-view-grok/security/advisories/new), as described in `SECURITY.md`.
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Layer or endpoint
+      description: Which layer of the globe, or which /api endpoint, is affected?
+      options:
+        - Aircraft — civil (OpenSky)
+        - Military aircraft (adsb.lol)
+        - Ships / tankers — AIS (Digitraffic keyless or AISStream)
+        - Satellites (CelesTrak)
+        - Earthquakes (USGS)
+        - Active fires (NASA FIRMS)
+        - Launches (Launch Library 2)
+        - Roads / traffic (Overpass, TomTom)
+        - Cameras / CCTV (Austin, Caltrans, TfL, Street View)
+        - Internet radio (Radio Browser)
+        - Bike share (GBFS)
+        - Terrain (Re:Earth)
+        - Weather (Open-Meteo)
+        - Open search (/api/geocode, /api/wiki, regional brief)
+        - Other / not sure
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: URL or request
+      description: The page URL, or the exact request (for example /api/celestrak/stations) that shows the problem.
+      placeholder: https://gods-eye-view-grok.vercel.app/ or /api/...
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      placeholder: The layer panel should list the satellites and the globe should draw them.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened?
+      placeholder: The layer stays empty and the panel meta reads ...
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and device
+      description: Browser version and device/OS (say "headless Chromium" if automated).
+      placeholder: Firefox on Linux desktop / Safari on iPhone
+    validations:
+      required: true
+  - type: textarea
+    id: console
+    attributes:
+      label: Console errors and failed requests
+      description: DevTools → Console and Network. Paste the exact error text, or the failing request URL and status. No keys or tokens.
+      render: text
+  - type: upload
+    id: screenshot
+    attributes:
+      label: Screenshot or recording
+      description: If the problem is visual, attach a screenshot or short recording.

@@ -170,7 +170,13 @@ build pipeline) is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 - **Bugs and ideas:** issues are open at
   <https://github.com/Kytosyn/gods-eye-view-grok/issues> — please include the
-  layer or endpoint, what you expected and what you saw.
+  layer or endpoint, what you expected and what you saw. The issue forms in
+  [`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE) ask for exactly that;
+  [`CONTRIBUTING.md`](CONTRIBUTING.md) covers running the app locally, the
+  quality gates and the branch/PR flow.
+- **Security:** report vulnerabilities privately through GitHub's private
+  vulnerability reporting on this repository — see [`SECURITY.md`](SECURITY.md).
+  Never paste API keys, tokens or `.env` contents into a public issue.
 - **Upstream credit:** God's Eye View by
   [Bilawal Sidhu](https://github.com/bilawalsidhu/gods-eye-view) (MIT). The
   upstream licence text is kept at [`gev/LICENSE`](gev/LICENSE); the repository
