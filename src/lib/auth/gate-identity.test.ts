@@ -1,8 +1,9 @@
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { SignJWT, exportJWK, type JWK } from "jose";
 import {
+  gateAccountIssuer,
   gateIdentityEnabled,
   gateIdentityFromHeaders,
   gateIdentityUserInfo,
@@ -211,6 +212,32 @@ describe("verifyGateIdentityToken", () => {
 });
 
 describe("gateIdentityFromHeaders", () => {
+  // Gate identity is fail-closed: it only runs with an explicit
+  // VITE_AUTH_ENABLED=true (the repo ships it off).
+  before(() => {
+    process.env.VITE_AUTH_ENABLED = "true";
+  });
+  after(() => {
+    delete process.env.VITE_AUTH_ENABLED;
+  });
+
+  it("fails closed without VITE_AUTH_ENABLED=true", async () => {
+    const key = await makeKey("k1");
+    const { fetchImpl } = staticJwks([key.jwk]);
+    const saved = process.env.VITE_AUTH_ENABLED;
+    process.env.VITE_AUTH_ENABLED = "false";
+    try {
+      const token = await signToken(key, { sub: "user-1" });
+      const identity = await gateIdentityFromHeaders(
+        new Headers({ "x-grok-identity": token }),
+        fetchImpl,
+      );
+      assert.equal(identity, null);
+    } finally {
+      process.env.VITE_AUTH_ENABLED = saved;
+    }
+  });
+
   it("verifies the header token end to end and fails closed without it", async () => {
     const key = await makeKey("k1");
     const { fetchImpl } = staticJwks([key.jwk]);
@@ -285,7 +312,7 @@ describe("gateIdentityFromHeaders", () => {
     );
     const identity = await gateIdentityFromHeaders(
       new Headers({
-        host: "my-session.grok-sandbox.com",
+        host: "my-app.example.test",
         "x-grok-identity": token,
       }),
       fetchImpl,
@@ -378,18 +405,55 @@ describe("gateIdentityFromHeaders", () => {
 });
 
 describe("gateIdentityEnabled", () => {
-  it("is enabled by default with no gate env vars", () => {
+  it("is disabled by default with no gate env vars", () => {
     delete process.env.GROK_PROJECT_ID;
     delete process.env.GROK_GATE_ORIGIN;
-    assert.equal(gateIdentityEnabled(), true);
+    delete process.env.VITE_AUTH_ENABLED;
+    assert.equal(gateIdentityEnabled(), false);
   });
 
-  it("is disabled when VITE_AUTH_ENABLED is false", () => {
+  it("is disabled when VITE_AUTH_ENABLED is explicitly false", () => {
     process.env.VITE_AUTH_ENABLED = "false";
     try {
       assert.equal(gateIdentityEnabled(), false);
     } finally {
       delete process.env.VITE_AUTH_ENABLED;
+    }
+  });
+
+  it("is enabled only for an explicit VITE_AUTH_ENABLED=true", () => {
+    process.env.VITE_AUTH_ENABLED = "true";
+    try {
+      assert.equal(gateIdentityEnabled(), true);
+    } finally {
+      delete process.env.VITE_AUTH_ENABLED;
+    }
+  });
+});
+
+describe("gateAccountIssuer", () => {
+  it("uses the resolved gate issuer, not a hardcoded platform origin", () => {
+    process.env.GROK_PROJECT_ID = "proj-123";
+    process.env.GROK_GATE_ORIGIN = ISSUER;
+    try {
+      assert.equal(gateAccountIssuer(new Headers()), ISSUER);
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
+      delete process.env.GROK_GATE_ORIGIN;
+    }
+  });
+
+  it("falls back to the configured AUTH_ISSUER when no gate endpoint resolves", () => {
+    process.env.GROK_PROJECT_ID = "proj-123";
+    process.env.AUTH_ISSUER = "https://idp.example.com";
+    try {
+      assert.equal(
+        gateAccountIssuer(new Headers({ host: "gods-eye-view.example.com" })),
+        "https://idp.example.com",
+      );
+    } finally {
+      delete process.env.GROK_PROJECT_ID;
+      delete process.env.AUTH_ISSUER;
     }
   });
 });
@@ -428,9 +492,9 @@ describe("gateIdentityUserInfo", () => {
       }),
       {
         id: "User-1",
-        email: "user-1@viewer.grok.invalid",
+        email: "user-1@viewer.gate.invalid",
         emailVerified: false,
-        name: "Grok user",
+        name: "Gate viewer",
       },
     );
   });
@@ -454,7 +518,7 @@ describe("gateIdentityUserInfo", () => {
 });
 
 describe("sessionBoundToGateIdentity", () => {
-  const provider = "grok-gate";
+  const provider = "gate";
 
   it("keeps the session when it is bound to the same gate sub", () => {
     assert.equal(

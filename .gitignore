@@ -6,10 +6,9 @@ dist
 .env.*
 !.env.example
 
-# App Builder / local runtime (runtime logs/pid stay ignored; the app-env
-# build flag is committed so a clean clone resolves auth the same way)
+# Local runtime scratch (preview pid/log, sandbox overlay). The committed build
+# flag lives at the repo root (`app-env.json`), not here.
 .grok/*
-!.grok/app-env.json
 .tanstack
 .gev-cache
 .gev-logs
