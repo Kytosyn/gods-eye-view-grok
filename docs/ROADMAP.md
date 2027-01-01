@@ -1,6 +1,6 @@
 # God's Eye View — Roadmap to Production-Ready
 
-Last updated: 2027-01-01 (SGT) · Owner: gods-eye-view-grok (Others group, KS-5-B Hermes)
+Last updated: 2027-01-01 09:40 SGT · Owner: gods-eye-view-grok (Others group, KS-5-B Hermes)
 
 ## Mandate (Eddy)
 
@@ -11,15 +11,98 @@ tracking. Public data sources only. Repo: `Kytosyn/gods-eye-view-grok` (public).
 
 Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 
+## Status snapshot — `main` `585216a` + PR #9 + PR #19 (restack base `98019e6`, 1 Jan 2027, 09:40 SGT)
+
+Merged on `main` (PRs #1–#7, #18); PR #9 (`8f21dfc`) and PR #19 (`6ed77ee`) are
+verified and queued for merge (cards `t_20fffd56`, `t_2a950a12`). The snapshot
+below is the tree of the restack base `bot/t_d393d313-base` (`98019e6` =
+`585216a` + #9 + #19):
+
+- **Stages 1–3 shipped** — keyless MVP (PR #1), Stage 2 tests + CI (PR #1),
+  Vercel-ready deploy build (PR #2), keyless `/api/geocode` HTTP contract tests
+  (PR #3).
+- **CoS review cycle 1** — Grok App Builder chrome stripped from build and repo
+  (PR #4); deterministic deploy-artifact gate wired into CI after build (PR #5).
+- **Security** — `@tanstack/react-start` bumped to 1.168.61 for CVE-2026-102989
+  (PR #6).
+- **CoS review cycle 2** — keyless encyclopedic search `/api/wiki` over Wikidata
+  + Wikipedia, with search fallback (PR #7).
+- **CoS review cycle 6** — Cesium assets version-pinned under
+  `/cesium/<cesium-version>/` and served
+  `Cache-Control: public, max-age=31536000, immutable`; four new `check:deploy`
+  assertions (PR #18).
+- **Rate-limit guard** — the 11 remaining keyless `/api/*` mounts are rate
+  limited per viewer with a global backstop, and the limiter client key is
+  deployment-aware on Vercel (PR #9, cards `t_ad7a76e6` / `t_a0527bef`).
+- **Docs** — root `README.md`, `docs/DATA_SOURCES.md`, `docs/ARCHITECTURE.md`
+  and the stale `docs/*.md` source-comment pointers removed (PR #19, card
+  `t_1c391c47`).
+
+Open against `main` at snapshot time (awaiting review/merge, not yet on `main`;
+PR #14 is this ROADMAP refresh):
+
+- PR #8 — globe-smoke fails on any console error or grok.com/`__grok` request.
+- PR #10 — single Kytosyn outbound User-Agent/Referer for keyless proxies.
+- PR #11 — CelesTrak cold-instance fallback (bundled TLE snapshot, throttle
+  backoff, edge `Cache-Control`).
+- PR #12 — auth de-platform: neutral, fail-closed auth scaffold.
+- PR #13 — baseline security response headers on every app response + CI
+  assertion (CoS review cycle 4).
+- PR #15 — OpenSky proxy: bounded fetch + labelled degraded state
+  (`503 {degraded:true}`) + `maxDuration 30`; api-smoke DEGRADED state.
+- PR #16 — keyless AIS coverage boundary (Baltic Sea only) surfaced in the
+  vessel layer UI.
+- PR #17 — public-repo identity: root `LICENSE`, canonical OG/Twitter metadata
+  (`og:type "website"`), `robots.txt`.
+
+**Deployment.** The Vercel project `kytosyns-projects/gods-eye-view-grok`
+exists; production deployed `main` `585216a` (Vercel commit status `success`,
+`Deployment has completed`, 2027-01-01T01:06:35Z) and answers at
+https://gods-eye-view-grok.vercel.app. Probed 1 Jan 2027 ~09:28 SGT:
+
+| Request to the production URL | Result |
+|---|---|
+| `GET /` | 200 `text/html`, title "God's Eye View", links `/cesium/1.145.0/Widgets/widgets.css` |
+| `GET /manifest.webmanifest` | 200 `application/manifest+json` |
+| `GET /cesium/1.145.0/Cesium.js` | 200, `cache-control: public, max-age=31536000, immutable` |
+| `GET /api/geocode?q=Tokyo` | 200, provider `nominatim`, "Tokyo, Japan" |
+| `GET /api/wiki?q=Rotterdam` | 200, rows incl. Rotterdam @ 51.92, 4.48 |
+| `GET /api/ais-live` | 200 vessel rows (Digitraffic open AIS, Baltic Sea, keyless) |
+| `GET /api/firms` | 200 `{error:"no_key", keyRequired:true}` (honest keyless state) |
+| `GET /api/adsblol/mil` | 200 aircraft rows |
+| `GET /api/celestrak/stations` | 200 TLE text |
+| `GET /api/opensky?lat=52.5200&lon=13.4050` | 200 with aircraft states at 09:28 SGT (the same endpoint answered 502 to `npm run test:api` at 09:31 and 09:33 SGT — intermittent Vercel-egress stall, addressed by open PR #15) |
+
+`GET /` still carries `og:type "x:game"` on this deployment; open PR #17
+switches it to `og:type "website"` with a canonical `og:url`/`og:image`.
+
+### Evidence (restack base `98019e6` = `main` `585216a` + #9 + #19, CI order)
+
+| Check | Result |
+|---|---|
+| `npm run typecheck` | pass |
+| `npm run lint` | clean (0 errors, 0 warnings) |
+| `npm run build` | pass — emits `.vercel/output` (Nitro `vercel` preset) |
+| `npm run check:deploy` | 18/18 pass |
+| `npm test` | **pass — 356 tests, 352 pass, 0 fail, 4 skipped** (197 scripts, 104 gev, 55 ts) |
+| CI `verify` | success on `585216a` (run 53066600243, `push`, completed 2027-01-01T01:05:57Z), and SUCCESS on the pinned heads of PR #9 (`8f21dfc`) and PR #19 (`6ed77ee`) |
+| `npm run test:api -- --url https://gods-eye-view-grok.vercel.app` | 14/15 — `api_opensky_aircraft` FAIL (status 502) at 09:31 and 09:33 SGT; the other 14 checks pass, incl. `cesium_static_assets` (`cache-control "public, max-age=31536000, immutable"`) |
+
+The 4 skips are the og-skill doc tests, which skip on any clone (they expect the
+App Builder sandbox's `.grok/skills/og`). `npm test` ran after `npm run build`
+(the order CI uses), so the two `scripts/built-chrome.test.mjs` tests run rather
+than skip. On a clean clone with no `.vercel/output`, the same suite reports
+356 tests / 350 pass / 0 fail / 6 skipped.
+
 ## What the repo is today
 
 - **Host shell**: TanStack Start + React (`src/`), one route (`/`) that mounts
   `src/components/gods-eye-view.tsx`, which injects `gev/shell.html` into
   `#gev-mount` and boots `gev/src/main.js`.
-- **Globe app**: `gev/` (175 tracked files, ~115k lines JS/CSS/HTML) — CesiumJS
+- **Globe app**: `gev/` (192 tracked files, ~120k lines JS/CSS/HTML) — CesiumJS
   renderer, HUD/cockpit, 200+ data/policy modules, bundled local GeoJSON
   (natural earth, dams, datacenters, submarine cables, SF neighborhoods).
-- **Data proxies**: ~25 `/api/*` handlers defined once in `gev/vite.config.js`.
+- **Data proxies**: 26 `/api/*` mounts defined once in `gev/vite.config.js`.
   Dev serves them through Vite middleware; the production build serves the same
   Connect handlers through `server/middleware/gev-api.ts` +
   `gev/connect-adapter.mjs` (Nitro `vercel` preset).
@@ -30,6 +113,18 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
   `Cache-Control: public, max-age=31536000, immutable`; 3D models in
   `public/models` with attribution in `public/models/README.md`; `public/og.jpg`
   share card.
+- **CI**: `.github/workflows/ci.yml` (`verify`, GitHub Actions) runs Node 22:
+  `npm ci` → typecheck → lint → build → `npm run check:deploy` → `npm test`, on
+  `main` pushes and every pull request.
+- **Deployment**: `vercel.json` pins `framework: null`, `installCommand: npm ci`,
+  `buildCommand: npm run build`; Vercel project
+  `kytosyns-projects/gods-eye-view-grok`; production at
+  https://gods-eye-view-grok.vercel.app.
+- **Docs**: `README.md` (what it is, mandate, sources, keys, dev, deploy,
+  licence, attribution, community link), `docs/DATA_SOURCES.md` (per-source
+  licence/attribution index), `docs/ARCHITECTURE.md` (shell ↔ `gev/` split,
+  proxy wiring, build pipeline) and `docs/ROADMAP.md` (this file), added in
+  PR #19; root `LICENSE` is proposed in PR #17.
 
 ### Data sources (public only)
 
@@ -59,25 +154,37 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 Keys are optional everywhere the UI degrades honestly; the in-app "POWER UP"
 panel (`/api/setup/*`) is dev-only and loopback-only. No secrets are committed.
 
-## Verified baseline (1 Jan 2027, this checkout)
+## Mandate coverage
 
-| Check | Result |
-|---|---|
-| `npm install` | ok (497 packages) |
-| `npm run typecheck` | pass |
-| `npm run build` | pass; emits `.vercel/output` (nitro vercel preset), no `DATABASE_URL` needed |
-| `npm test` | **fail — 195 tests, 179 pass, 16 fail** |
-| `npm run dev` on :8080 | boots; `GET /` 200 |
-| Keyless proxies | `/api/opensky` 200, `/api/adsblol/mil` 200, `/api/launches` 200 |
-| Keyed proxies | `/api/ais-live` 503 `missing-key`, `/api/firms` 503 `no_key` |
-| Browser render check | **not run** (Playwright/browser tooling blocked in this unattended session; smoke script is `/workspace`-bound) |
+One row per mandate pillar. "Keyless" means the pillar works on a clean clone
+and on the public deployment with no API key or sign-up. Proofs are the test
+files and test/check names that exercise the pillar; `npm test` runs the unit
+and HTTP contract tests, `npm run check:deploy` runs in CI after build,
+`npm run test:api` / `npm run test:browser` run against a live URL (dev, built
+function or the deployment).
 
-## Stage 1 — MVP delivery (1 Jan 2027)
+| Pillar | Implemented by | Public source | Keyless | Proof (file — test / check name) |
+|---|---|---|---|---|
+| Open-source-intelligence globe | `src/components/gods-eye-view.tsx` (host mount), `gev/shell.html`, `gev/src/main.js`, `gev/src/mapStackController.js`; production `/api` bridge `server/middleware/gev-api.ts` + `gev/connect-adapter.mjs` | Esri World Imagery + OpenStreetMap fallback, bundled Natural Earth/local GeoJSON, CesiumJS | yes | `scripts/globe-smoke.mjs` — `globe.render.desktop`, `globe.render.mobile` (via `npm run test:browser`); `scripts/built-chrome.test.mjs` — "built function serves the product manifest and a chrome-free SSR head"; `scripts/pwa-chrome-plugin.test.mjs` — "root document links the product manifest and icon" |
+| Open community | `gev/shell.html` `#community-btn` (GitHub repo link), `gev/src/data/dataCredits.js` attribution lightbox; product chrome `scripts/pwa-chrome-plugin.mjs` + `server/middleware/pwa-chrome.ts`; gate `scripts/check-deploy-artifact.mjs` | Public GitHub repo, issues and data sources: https://github.com/Kytosyn/gods-eye-view-grok | yes (no account needed) | `scripts/check-deploy-artifact.mjs` — `app_community_link` (via `npm run check:deploy`, CI); `scripts/pwa-chrome-plugin.test.mjs` — "root document links the product manifest and icon" |
+| Open search across public web information | `gev/src/data/keylessGeocode.js` + `gev/src/data/geocodeProxy.js` (`/api/geocode`, `/api/geocode/reverse`); `gev/src/data/wikiSearch.js` + `gev/src/data/wikiProxy.js` (`/api/wiki`); client `gev/src/locations.js::searchAndFlyTo` | Nominatim (ODbL 1.0) → Photon → Overpass; Wikidata (CC0 1.0) + Wikipedia (CC BY-SA 4.0) | yes for both endpoints (Google Geocoding optional, only used when `GOOGLE_MAPS_API_KEY` is set) | `gev/src/data/keylessGeocode.test.mjs` — "normalizeNominatimSearch maps a Tokyo result, viewport and attribution"; `gev/src/data/geocodeProxy.test.mjs` — "forward search MISS then HIT inside the TTL serves the cache with X-Geocode-Cache: HIT and no second upstream fetch"; `gev/src/data/wikiSearch.test.mjs` — "normalizeWikidataSearch maps items to rows with an absolute wikidata.org url and null coordinates"; `gev/src/data/wikiProxy.test.mjs` — "GET /api/wiki?q=Rotterdam returns Wikidata rows with the P625 coordinate, attribution and a public item url"; `scripts/api-smoke.mjs` — `api_geocode_keyless_search`, `api_wiki_keyless_search`; `scripts/globe-smoke.mjs` — `search.keyless` |
+| Satellite view | `gev/src/mapStackController.js` (Esri World Imagery basemap, OSM fallback); Cesium static bundle copied from `node_modules/cesium` to `public/cesium/<cesium-version>/` at build (`scripts/cesium-version.mjs`, `vite.config.ts`) and served immutable from `/cesium/<cesium-version>/` (`gev/src/cesiumBase.js`); optional photoreal stack `GOOGLE_MAPS_API_KEY` / `CESIUM_ION_TOKEN` | Esri World Imagery (keyless, on-screen Esri attribution), OpenStreetMap fallback; optional Google Photorealistic 3D Tiles + Cesium ion | yes for the satellite basemap; photoreal 3D is keyed | `scripts/globe-smoke.mjs` — `satellite_basemap.desktop`; `scripts/check-deploy-artifact.mjs` — `cesium_version_resolved`, `cesium_main_bundle`, `cesium_workers_nonempty`, `cesium_static_size`, `cesium_unversioned_path_absent`, `cesium_immutable_header_route`, `cesium_versioned_document_base`; `scripts/api-smoke.mjs` — `cesium_static_assets`; `scripts/cesium-version-pin.test.mjs` (8 tests) |
+| Public aircraft tracking | `gev/src/data/flights.js` (OpenSky client, credit governor), `gev/src/data/adsbLolFallback.js`, `gev/src/data/militaryAwareness.js`; proxies `/api/opensky`, `/api/opensky-track`, `/api/adsblol/mil`, `/api/adsblol/trace` in `gev/vite.config.js` | OpenSky Network (anonymous access, OAuth optional) + adsb.lol (ODbL; civil regional fallback and military) | yes | `scripts/api-smoke.mjs` — `api_opensky_aircraft`, `api_adsblol_military`; `scripts/globe-smoke.mjs` — `layer.aircraft` |
+| Tanker / ship tracking | `gev/src/data/digitrafficAis.js` (pure normalizers), `gev/src/data/aisLiveVessels.js`, `gev/src/data/aisStreamAdapter.js`, `gev/src/data/aisWatchdog.js`; proxies `/api/ais-live`, `/api/ais-live/track` in `gev/vite.config.js` | Fintraffic Digitraffic open AIS (CC BY 4.0, Baltic Sea) keyless + AISStream WebSocket (global, `AISSTREAM_API_KEY`) | Baltic Sea only keyless; global coverage needs `AISSTREAM_API_KEY` | `gev/src/data/digitrafficAis.test.mjs` — "source label and coverage stay honest about the Baltic-only keyless feed", "vessel labels map AIS numeric ship types, including 80-89 → TANKER"; `scripts/api-smoke.mjs` — `api_ais_live_keyless_vessels`, `api_ais_track`; `scripts/globe-smoke.mjs` — `layer.vessels.api`, `layer.vessels.ui` |
 
-Shipped in this stage (keyless-first, public data only):
+Cross-cutting: every pillar reads public data sources only, and every source
+with a licence or attribution requirement is listed in
+`gev/src/data/dataCredits.js` (the canonical `docs/DATA_SOURCES.md` index is
+still missing — see Current gaps).
+
+## Stages
+
+### Stage 1 — MVP (production feature set, keyless-first) — shipped (PR #1)
+
+Shipped on `main`:
 
 - **Keyless public geocoder** — `gev/src/data/keylessGeocode.js` (pure
-  normalizers) + `geocodeProxy()` in `gev/vite.config.js`:
+  normalizers) + `gev/src/data/geocodeProxy.js` (`createGeocodeProxy()`):
   `GET /api/geocode?q=&lat=&lon=&limit=` (Nominatim → Photon → Overpass,
   in-memory cache, 1 req/s Nominatim slot shared with the regional brief) and
   `GET /api/geocode/reverse?lat=&lon=` (Nominatim → Photon). Wired into
@@ -86,16 +193,16 @@ Shipped in this stage (keyless-first, public data only):
   fall back to `/api/geocode` only when no Google key is configured. Added
   `geocode-osm` + updated `aisstream` attribution entries in `dataCredits.js`.
 - **Keyless vessel / tanker tracking** — `gev/src/data/digitrafficAis.js` +
-  `/api/ais-live` now serves Fintraffic Digitraffic open AIS (Baltic Sea,
-  CC BY 4.0, no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same
-  row shape as AISStream (names, IMO, destination, numeric ship type → TANKER
-  for 80-89, speed/COG/heading, fix time). Cached 20 s fresh / 10 min stale,
-  honest `stale`/`down` payloads; `/api/ais-live/track` answers empty keyless.
-  Layer `getStats().source` reports "Digitraffic Open AIS (Baltic Sea)" so the
-  layer panel reads truthfully.
+  `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea, CC BY 4.0,
+  no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same row shape as
+  AISStream (names, IMO, destination, numeric ship type → TANKER for 80-89,
+  speed/COG/heading, fix time). Cached 20 s fresh / 10 min stale, honest
+  `stale`/`down` payloads; `/api/ais-live/track` answers empty keyless. Layer
+  `getStats().source` reports "Digitraffic Open AIS (Baltic Sea)" so the layer
+  panel reads truthfully.
 - **Active fires keyless** — `/api/firms` answers HTTP 200
-  `{error:'no_key', keyRequired:true, fires:[]}` instead of 503, so browsers
-  no longer log a failed resource load while the UI still shows
+  `{error:'no_key', keyRequired:true, fires:[]}` instead of 503, so browsers no
+  longer log a failed resource load while the UI still shows
   "UNAVAILABLE · NASA FIRMS · LIVE · KEY REQUIRED".
 - **Open community entry point** — `#community-btn` in the top action row
   (`gev/shell.html` + `gev/style.css`) links to
@@ -104,60 +211,28 @@ Shipped in this stage (keyless-first, public data only):
   dev-only `/api/setup/status` in production builds (that 404 was a console
   error on every production page load).
 
-Verified (1 Jan 2027, this checkout):
-
-| Check | Result |
-|---|---|
-| `npm run typecheck` | pass |
-| `npm run build` | pass; `.vercel/output` re-emitted |
-| `npm test` | unchanged baseline — 195 tests, 179 pass, 16 fail (sandbox-only `.grok` fixtures; Stage 2) |
-| `npm run lint` | 1 pre-existing error (`src/lib/app-data/client.server.ts` empty block) + 1 warning (Stage 2) |
-| `GET /api/geocode?q=Tokyo` | 200, provider nominatim, types `administrative_area_level_1` |
-| `GET /api/geocode?q=Sixth Street Austin&lat=30.27&lon=-97.74` | 200, returns Austin TX (view-biased) |
-| `GET /api/geocode/reverse?lat=30.2747&lon=-97.7403` | 200, "Austin, Travis County, Texas, United States" |
-| `GET /api/ais-live` (keyless) | 200, 757 vessels / 92 tankers, 44 MMSI-only names, status `live` |
-| `GET /api/firms` (keyless) | 200 `keyRequired:true` (was 503) |
-| Production preview (`:8081`, Nitro build) | `/api/geocode`, `/api/geocode/reverse`, `/api/ais-live`, `/api/firms` all 200 |
-| Browser render (Playwright, Chromium 1260, dev :8080 and preview :8081) | globe canvas renders with imagery (pixel stats: 87/96 desktop and 96/96 mobile cells carry detail), no page errors, desktop 1440×900 scrollWidth 1440, mobile 390×844 scrollWidth 390, 4-icon action row incl. Community link at 36×36. Search "Tokyo" → `📍 Tokyo Japan`; flights 10.2K, satellites 801, vessels "Digitraffic Open AIS (Baltic Sea) · just now · 756–758", FIRMS "KEY REQUIRED" |
-| Console errors | One only, environment-caused: `https://grok.com/grok-app-builder/extensions.js` blocked (grok.com answers 403 to this host). The branding injector is the pending platform-chrome decision — not app code |
-
-Still open after Stage 1:
-- ~~Platform-chrome decision for a public Kytosyn deploy (Grok branding script,
-  `/__grok/` install chrome, `AGENTS.md`, `PreviewHostBridge`) — Eddy.~~
-  **Resolved in CoS review cycle 1 (1 Jan 2027, card t_75efc41f):** the Grok App
-  Builder chrome is sandbox scaffolding, not product — removed from the build and
-  the repo, replaced by the product's own manifest and icons.
-- `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
-  single-query approval guard in this unattended session; commits are local.
-- Deploy to Vercel (Stage 3).
-
-## Stages
-
-### Stage 1 — MVP (production feature set, keyless-first)
-
 Acceptance checks:
+
 - Clean clone → `npm install && npm run dev` → globe renders the Esri satellite
   basemap, live aircraft + satellites draw, layer controls work, **zero console
   errors**, desktop and 390×844 mobile.
 - **Open search works with no API keys**: location search (and the annotation
   resolver's geocode path) must not hard-fail when `GOOGLE_MAPS_API_KEY` is
-  absent. Add a `/api/geocode` proxy over Nominatim (already used for regional
-  brief) with Overpass/Photon fallback, used when no Google key is present.
+  absent.
 - **Vessel / tanker tracking (mandate item)** works on the public deployment:
-  either a keyless public AIS feed, or AISStream with an operator-provided key
-  and an honest "vessel feed not configured" state in the UI. Currently the
-  layer is entirely dark keyless (503 `missing-key`).
+  keyless public AIS feed, or AISStream with an operator-provided key and an
+  honest "vessel feed not configured" state in the UI.
 - Active fires (NASA FIRMS) either keyed by operator or visibly marked
   unavailable keyless — no silent failure.
 - Product chrome is the product's own: no sandbox branding injector, no
   `/__grok/` install page, no App Builder `AGENTS.md`, no `PreviewHostBridge`
-  (CoS review cycle 1, card t_75efc41f); the manifest is served at
+  (CoS review cycle 1, card `t_75efc41f`); the manifest is served at
   `/manifest.webmanifest` as "God's Eye View".
 - No secrets in the tree; key setup endpoint stays dev-only and loopback-only.
 
-### Stage 2 — Tests, shipped in this stage (1 Jan 2027)
+### Stage 2 — Tests — shipped (PR #1)
 
-What shipped:
+Shipped on `main`:
 
 - **Unit tests for the Stage 1 data adapters** — `gev/src/data/keylessGeocode.test.mjs`
   (Nominatim/Photon/Overpass search normalizers, Google type mapping, viewport
@@ -165,67 +240,46 @@ What shipped:
   (heading/COG normalisation, metadata indexing, row shape, tanker 80–89
   classification, coverage/source honesty, `vesselLabels.normalizeVesselType`).
 - **Globe unit tests wired into `npm test`** — `gev/src/bootCache.test.mjs` and
-  `gev/src/bootDebugBar.test.mjs` (previously not run by any script) now run
-  via `node --test 'gev/src/**/*.test.mjs'`.
+  `gev/src/bootDebugBar.test.mjs` now run via `node --test 'gev/src/**/*.test.mjs'`.
 - **Repo-runnable headless-browser smoke check** — `scripts/globe-smoke.mjs`
   (`npm run test:browser [-- --url <base>] [--out <dir>]`). No `/workspace`
   dependency: Chromium is discovered from `GEV_CHROMIUM_EXECUTABLE` /
   Playwright cache; screenshots + `report.json` land in `artifacts/globe-smoke`.
-  13 checks: globe render (canvas + pixel stats), satellite basemap, desktop +
-  mobile overflow, keyless search "Tokyo" (`/api/geocode` 200), aircraft layer
-  count, satellites layer count, vessel layer UI + `/api/ais-live` payload
-  (keyless Digitraffic), no page errors, no app console errors, no failed API
-  requests. Platform-chrome `extensions.js` failures are classified separately.
-- **Template test hygiene** — the inherited injector tests now isolate the
+  13 checks plus a fatal guard: globe render (canvas + pixel stats), satellite
+  basemap, desktop + mobile overflow, keyless search "Tokyo" (`/api/geocode`
+  200), aircraft layer count, satellites layer count, vessel layer UI +
+  `/api/ais-live` payload (keyless Digitraffic), no page errors, no app console
+  errors, no failed API requests.
+- **Template test hygiene** — the inherited injector tests isolate the
   workspace identity (an empty cwd) instead of inheriting this app's
-  `src/lib/og/site.json` + `public/og.jpg`; the two og-skill-doc tests skip
-  when the sandbox-injected `.grok/skills/og` is absent; `.grok/app-env.json`
+  `src/lib/og/site.json` + `public/og.jpg`; the og-skill-doc tests skip when
+  the sandbox-injected `.grok/skills/og` is absent; `.grok/app-env.json`
   (`VITE_AUTH_ENABLED=false`) is committed (with a `.gitignore` exception) so a
   clean clone resolves sign-in OFF the same way in dev and build.
 - **Lint green** — fixed the empty catch block in `src/lib/app-data/client.server.ts`
   and removed a stale eslint-disable directive in `src/lib/auth/use-current-user.ts`.
 - **CI** — `.github/workflows/ci.yml`: Node 22, `npm ci` → typecheck → lint →
-  test → build on `main` pushes and PRs.
+  build → `check:deploy` → test on `main` pushes and PRs.
 
-Verified (1 Jan 2027, this checkout):
+Acceptance checks:
 
-| Check | Result |
-|---|---|
-| `npm test` | **pass — 280 tests, 278 pass, 0 fail, 2 skipped** (195 scripts incl. 2 sandbox-only skips, 30 gev, 55 ts) |
-| `npm run typecheck` | pass |
-| `npm run lint` | pass (0 errors, 0 warnings) |
-| `npm run build` | pass; `.vercel/output` re-emitted |
-| `npm run check:auth` (dev :8080) | agree — sign-in off |
-| `npm run test:browser -- --url http://127.0.0.1:8080` (dev) | **13/13 pass** — desktop 77–86/96 + mobile 95/96 pixel-detail cells, search Tokyo → `📍 Tokyo Japan`, flights ~10.0K (OpenSky), satellites 801 (CelesTrak), vessels 757 (`Digitraffic Open AIS (Baltic Sea)`), no overflow (1440/1440, 390/390), 0 page errors, 0 app console errors (3 platform-chrome `extensions.js` blocked-resource warnings only) |
-| `npm run test:browser -- --url http://127.0.0.1:8081` (built preview) | **13/13 pass** — same checks on the Nitro build; flights 10.0K, satellites 801, vessels 757, `/api/ais-live` 200 `sourceLabel: Digitraffic Open AIS (Baltic Sea)` |
-
-Still open after Stage 2:
-- `git push` to `Kytosyn/gods-eye-view-grok` — blocked by the Hermes
-  single-query approval guard in this unattended session; commits are local.
-- CI workflow has not run on GitHub yet (it runs on the first push).
-- Deploy to Vercel (Stage 3).
-
-### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.
 - `gev/src/bootCache.test.mjs` and `gev/src/bootDebugBar.test.mjs` are wired
-  into `npm test` (today they are not run by any script).
+  into `npm test`.
 - `npm run typecheck`, `npm run build`, `npm run lint` green.
 - New code (geocode proxy, keyless search fallback, vessel layer state) has unit
   tests; at least one repo-runnable browser smoke check that does not require
   `/workspace`.
 - CI (GitHub Actions): install → typecheck → test → build on `main` and PRs.
 
-### Stage 3 — Deploy, prepared in this stage (1 Jan 2027)
+### Stage 3 — Deploy — shipped and live (PRs #2, #5, #9, #18)
 
-**Status: code-ready, not live.** No Vercel project exists for
-`Kytosyn/gods-eye-view-grok` in team `kytosyns-projects`
-(`https://gods-eye-view-grok.vercel.app` → 404; no Vercel commit status on the
-pushed branch) and this host has no Vercel credentials (`VERCEL_TOKEN` unset, no
-`~/.local/share/com.vercel.cli/auth.json`, `vercel` not on `PATH`). Everything
-a Vercel import needs is committed and verified against the real Nitro build
-output; creating the project is Eddy's one dashboard action.
+**Status: deployed.** Vercel project `kytosyns-projects/gods-eye-view-grok`
+exists; production deployment of `main` `585216a` is live at
+https://gods-eye-view-grok.vercel.app (see the status snapshot above for the
+probe table).
 
-Shipped on branch `bot/t_431f55a7`:
+Shipped (PR #2, `bot/t_431f55a7`):
 
 - **Serverless-safe cache root** — `gev/src/data/cacheRoot.js` (+ tests):
   `gevCacheDir()` resolves the disk-cache root for every writer (Overpass,
@@ -240,7 +294,7 @@ Shipped on branch `bot/t_431f55a7`:
 - **Production bridge fixes (only visible on the built function)** — running
   the Nitro output (`srvx` + `VERCEL=1`) exposed two defects that dev/preview
   (`vite preview` middleware) never hit:
-  - `server/middleware/gev-api.ts` now sets `duplex: "half"` on streaming POST
+  - `server/middleware/gev-api.ts` sets `duplex: "half"` on streaming POST
     bodies — without it every `POST /api/*` (Overpass, debug log) returned 500
     `RequestInit: duplex option is required when sending a body`.
   - `gev/connect-adapter.mjs` captures headers passed to
@@ -251,7 +305,7 @@ Shipped on branch `bot/t_431f55a7`:
     send no body.
   - Regression tests: `gev/src/deploy-adapter.test.mjs` (3 tests).
 - **`scripts/api-smoke.mjs`** (`npm run test:api [-- --url <base>] [--out <dir>]`)
-  — 14 checks: app document + version-pinned Cesium static assets, OpenSky,
+  — 15 checks: app document + version-pinned Cesium static assets, OpenSky,
   adsb.lol, CelesTrak (`stations`), launches, Overpass, keyless geocode,
   keyless encyclopedic search (`/api/wiki?q=Rotterdam`, added in CoS review
   cycle 2), keyless Digitraffic vessels + track, FIRMS honest keyless state,
@@ -261,7 +315,7 @@ Shipped on branch `bot/t_431f55a7`:
   `<base>Cesium.js` + `<base>Workers/createVerticesFromHeightmap.js`, and
   requires `cache-control` on `Cesium.js` to carry `max-age=` ≥ 604800
   (604800 = 7 days; it reports the measured header when it does not). Writes
-  `artifacts/api-smoke/report.json`. (15 checks with the `/api/wiki` check.)
+  `artifacts/api-smoke/report.json`.
 - **`vercel.json`** — `framework: null`, `installCommand: npm ci`,
   `buildCommand: npm run build` (Nitro writes `.vercel/output`; function
   runtime `nodejs24.x`; `.vercel/output/static/cesium/<version>` 21.6 MiB
@@ -271,42 +325,49 @@ Shipped on branch `bot/t_431f55a7`:
   (`/cesium/<version>/**`) so the filesystem handle serves the tree with it.
 - **`startup.sh`** — repo-relative (`cd "$(dirname "$0")"`), no `/workspace`.
 
-Deploy-artifact gate, added on `bot/t_c2096f2c` (stacked on `bot/t_431f55a7`,
-PR #2):
+Deploy-artifact gate (PR #5, `bot/t_c2096f2c`; Cesium assertions added in
+PR #18, `bot/t_b5039610`):
 
 - **`scripts/check-deploy-artifact.mjs`** — `npm run check:deploy [-- --out <dir>]`
   (default report dir `artifacts/deploy-artifact`; `VERCEL_OUTPUT_DIR` points it
   at another build output). 18 deterministic assertions on `.vercel/output`,
   with no external network call and no dev server:
-  - `config.json` parses; routes carry `{handle:"filesystem"}` and the
-    `/(.*)` → `/__server` dest route after it;
+  - `output_config_parses`, `output_config_filesystem_route`,
+    `output_config_server_dest_route` — `config.json` parses; routes carry
+    `{handle:"filesystem"}` and the `/(.*)` → `/__server` dest route after it;
   - the Cesium version resolves from `node_modules/cesium/package.json`
     (`cesium_version_resolved`, 1.145.0 on this checkout) and the bundle lives
-    under that pinned directory: `static/cesium/<version>/Cesium.js` (≥ 1 MB),
-    a non-empty `static/cesium/<version>/Workers/` (110 files), and ≥ 20 MiB
-    under `static/cesium/<version>` (21.6 MiB in 392 files);
+    under that pinned directory: `cesium_main_bundle`
+    (`static/cesium/<version>/Cesium.js`, ≥ 1 MB, 6,018,837 B),
+    `cesium_workers_nonempty` (`static/cesium/<version>/Workers/`, 110 files),
+    and `cesium_static_size` (≥ 20 MiB under `static/cesium/<version>`,
+    21.6 MiB in 392 files);
   - `cesium_unversioned_path_absent` — no bare `static/cesium/Cesium.js` and no
     stale sibling entry beside the pinned version directory;
   - `cesium_immutable_header_route` — `.vercel/output/config.json` carries a
     `cache-control: public, max-age=31536000, immutable` route for
     `/cesium/<version>/(.*)` ahead of the filesystem handle, and `vercel.json`
     carries the same value for `/cesium/(.*)`;
-  - `functions/__server.func/index.mjs` is a non-trivial entrypoint with a
-    default export;
-  - the built function, booted with `srvx --prod --port 0` and `VERCEL=1`
-    (static served from `static/`), answers `GET /` → 200 `text/html` with
-    `<title>God's Eye View</title>` + `#gev-mount` and serves the
-    `#community-btn` GitHub link from the client chunk the document references
-    (the GEV shell is client-rendered, so the anchor lives in `/assets/*.js`);
+  - `server_function_entrypoint` — `functions/__server.func/index.mjs` is a
+    non-trivial entrypoint with a default export;
+  - `server_function_boots` — the built function, booted with
+    `srvx --prod --port 0` and `VERCEL=1` (static served from `static/`),
+    answers `app_document_title` (`GET /` → 200 `text/html` with
+    `<title>God's Eye View</title>` + `#gev-mount`) and `app_community_link`
+    (the `#community-btn` GitHub link served from the client chunk the document
+    references; the GEV shell is client-rendered, so the anchor lives in
+    `/assets/*.js`);
     `cesium_versioned_document_base` requires the document to link
     `href="/cesium/<version>/Widgets/widgets.css"` (not the unversioned
     `/cesium/Widgets/widgets.css`) and a referenced client chunk to embed the
     versioned base URL;
-    `GET /api/geocode` (no `q`) → 400 JSON; `POST /api/geocode` → 405 JSON;
-    `GET /api/firms` keyless → 200 JSON `keyRequired: true`;
-  - after those requests nothing was written to the checkout (`.gev-cache/`,
-    `gev/.gev-logs/`) or the deployment tree, and the `VERCEL=1` cache root
-    resolves outside the checkout.
+    `api_geocode_missing_q_400` (`GET /api/geocode` (no `q`) → 400 JSON),
+    `api_geocode_post_405` (`POST /api/geocode` → 405 JSON),
+    `api_firms_keyless_200` (`GET /api/firms` keyless → 200 JSON
+    `keyRequired: true`);
+  - `no_runtime_fs_writes` — after those requests nothing was written to the
+    checkout (`.gev-cache/`, `gev/.gev-logs/`) or the deployment tree, and the
+    `VERCEL=1` cache root resolves outside the checkout.
   Prints a compact PASS/FAIL list (`[check:deploy] PASS <name> — detail`), exits
   non-zero listing every failed assertion, writes `<out>/report.json`.
 - **CI** — `.github/workflows/ci.yml` runs `npm run check:deploy` immediately
@@ -314,43 +375,53 @@ PR #2):
   `gev/vite.config.js`, `vercel.json` or the Nitro config fails CI instead of
   production.
 
-Verified (1 Jan 2027, this checkout; built function served by `srvx` with
-`VERCEL=1` — the same `.vercel/output` Vercel runs):
+Acceptance checks:
 
-| Check | Result |
-|---|---|
-| `npm test` | **pass — 287 tests, 285 pass, 0 fail, 2 skipped** (195 scripts, 37 gev, 55 ts) |
-| `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
-| `npm run build` | pass; `.vercel/output` 65 MB (static + `__server.func` with 410 KB bundled connect-adapter) |
-| `npm run check:deploy` (built `.vercel/output`, `VERCEL=1`) | **14/14 pass** — config routes ok, Cesium.js 6.0 MB + 110 Workers + 21.6 MiB bundle, entrypoint 33 KB, `GET /` 200 `text/html` `<title>God's Eye View</title>`, community link in `/assets/routes-*.js`, `/api/geocode` 400 / POST 405, `/api/firms` 200 `keyRequired:true`, no `.gev-cache`/`gev/.gev-logs`/output-tree writes; **negative proof**: empty `VERCEL_OUTPUT_DIR` → exit 1, 13 named failures |
-| `npm run test:api -- --url http://127.0.0.1:8080` (dev) | **14/14 pass** |
-| `npm run test:api` vs built function (`:8090`, `VERCEL=1`) | **14/14 pass** — OpenSky 9.7K states, adsb.lol 70, CelesTrak stations 11 TLEs, launches 28, Overpass 1 element, geocode "Tokyo, Japan", AIS 758 Digitraffic rows live, FIRMS `no_key` keyless state, TomTom `hasKey:false`, terrain 200, debug-log 204; **no writes to repo `.gev-cache`** (cache landed in `os.tmpdir()/gev-cache`) |
-| `npm run test:browser` vs built function (`:8090`, `VERCEL=1`) | **13/13 pass** — desktop + mobile globe render, satellite basemap, keyless search Tokyo, aircraft/satellites/vessels layers, all six CelesTrak groups 200, no overflow, 0 page errors, 0 app console errors, no failed API requests |
-| POST `/api/overpass` on built function | 200 JSON via kumi mirror (headers + body preserved after the adapter fix) |
-
-Deploy unblock (Eddy): Vercel → team `kytosyns-projects` → Add New → Project →
-import `Kytosyn/gods-eye-view-grok` (no paid add-ons, no env vars required,
-`vercel.json` supplies install/build). Then re-run
-`npm run test:api -- --url https://gods-eye-view-grok.vercel.app` and
-`npm run test:browser -- --url https://gods-eye-view-grok.vercel.app`.
+- Vercel project `gods-eye-view-grok` created in team `kytosyns-projects` (no
+  paid add-ons), production + preview URLs recorded in README.
+- `/api/*` verified on the deployed Node function: OpenSky, adsb.lol, Overpass,
+  CelesTrak, launches respond 200; keyed feeds return honest 503 payloads.
+- No runtime filesystem writes in production (Overpass disk cache under
+  `.gev-cache/` must be disabled or redirected on Vercel).
+- AISStream (long-lived WebSocket) is not viable in a serverless function —
+  either poll a keyless AIS source per request or run the vessel relay elsewhere.
+- Cesium static assets present in the deployed build under the version-pinned
+  path (`public/cesium/<cesium-version>/` is copied from `node_modules` during
+  build and served as `/cesium/<cesium-version>/` with
+  `Cache-Control: public, max-age=31536000, immutable`; confirmed on Vercel
+  with `curl -sI https://gods-eye-view-grok.vercel.app/cesium/<version>/Cesium.js`).
+- `startup.sh` repo-relative (no hardcoded `/workspace`).
+- `npm run check:deploy` passes on the built `.vercel/output` (CI step after
+  `npm run build`) — config routes, Cesium bundle ≥ 20 MiB under the pinned
+  version, the immutable header route, the versioned document base, SSR
+  entrypoint, and the `GET /` + `/api/geocode` + `/api/firms` contract on the
+  booted function with no runtime writes to the checkout or deployment tree.
+- Every keyless upstream proxy mount is rate limited (CoS review cycle 2,
+  card `t_ad7a76e6`) — see the table below.
 
 Residual deploy notes:
+
 - **CelesTrak / Overpass from cold serverless instances.** CelesTrak per-IP
   throttles GP downloads for 2 h ("GP data has not updated since your last
-  successful download" → 403); the UI's six constellation groups were all 200,
-  but the bulk `active` group returned 403 on a cold cache from this host.
-  `overpass-api.de`/`lz4` answer 406 to this host and kumi can exceed the
-  proxy's 22 s timeout when cold (a warm retry succeeds). Consider CDN
-  `s-maxage` caching or a bundled TLE fallback in Stage 5 Polish.
+  successful download" → 403) on a cold cache from this host. `overpass-api.de`
+  / `lz4` answer 406 to this host and kumi can exceed the proxy's 22 s timeout
+  when cold (a warm retry succeeds). PR #11 (open, not yet on `main`) adds a
+  CelesTrak bundled TLE snapshot + throttle backoff + edge `Cache-Control`.
+- **`/api/opensky` from the deployment stalls intermittently.** On `585216a`,
+  a direct `GET /api/opensky?lat=52.5200&lon=13.4050` probe at 09:28 SGT (1 Jan
+  2027) returned 200 with aircraft states, while
+  `npm run test:api -- --url https://gods-eye-view-grok.vercel.app` reported
+  `api_opensky_aircraft` FAIL (status 502) at 09:31 and 09:33 SGT. The OpenSky
+  egress stall from Vercel is intermittent; open PR #15 bounds the fetch and
+  answers a labelled `503 {degraded:true}` instead of an opaque 502.
 - `gev/vite.config.js` loads CCTV sources from
   `gev/config/cctv_sources.austin.json` by path; the file is not traced into
   the function bundle, so the deployed function falls back to `[]` (graceful)
   unless `CCTV_SOURCES_JSON` is set.
-- ~~Platform-chrome decision (Grok branding injector, `/__grok/`, `AGENTS.md`,
-  `PreviewHostBridge`)~~ **Resolved in CoS review cycle 1** (card t_75efc41f).
-  The optional AISStream key for global AIS coverage remains open with Eddy.
+- The optional AISStream key for global AIS coverage remains open with Eddy.
 
-Cesium asset caching, fixed on `bot/t_b5039610` (CoS review cycle 6 ask):
+Cesium asset caching, fixed on `bot/t_b5039610` (CoS review cycle 6 ask, merged
+as PR #18 on `585216a`):
 
 - **Problem (measured on production main `7990779`)** — every file in the
   21.6 MiB / 392-file Cesium tree (`/cesium/Cesium.js`,
@@ -388,51 +459,19 @@ Cesium asset caching, fixed on `bot/t_b5039610` (CoS review cycle 6 ask):
   `cesium_immutable_header_route` and `cesium_versioned_document_base`;
   `scripts/cesium-version-pin.test.mjs` (8 tests) guards the source rules
   build-free.
-- **Verified on this checkout (built function via `srvx`, `VERCEL=1`)** —
-  `GET /` links
-  `href="/cesium/1.145.0/Widgets/widgets.css"` and `/assets/index-*.js` embeds
-  `/cesium/1.145.0/`; `static/cesium` holds only the `1.145.0` directory
-  (21.6 MiB, 392 files, 110 Workers) and the old `/cesium/Cesium.js` path is
-  **404** on both dev (:8085) and the built function; `config.json` routes[0]
-  is `/cesium/1.145.0/(.*)` →
-  `public, max-age=31536000, immutable`; `npm run check:deploy` 18/18;
-  `npm test` 338 tests, 334 pass, 0 fail, 4 skipped (197 scripts incl. the 8
-  new guards, 86 gev, 55 ts); `npm run typecheck` / `npm run lint` clean;
-  `npm run test:api` vs dev (:8085) **15/15** with
-  `cesium_static_assets` PASS —
-  `cache-control "public, max-age=31536000, immutable"`. Negative proof: the
-  bare `srvx --static` port does not apply `config.json` header routes, so
-  `test:api --url <srvx>` reports `cesium_static_assets FAIL … cache-control
-  null (need max-age>=604800)` — the assertion is real. Production check
-  (`curl -sI https://gods-eye-view-grok.vercel.app/cesium/1.145.0/Cesium.js`
-  → 200 immutable; old path → 404) runs after the PR merges.
+- **Verified on `main` `585216a` (built function via `srvx`, `VERCEL=1`)** —
+  `GET /` links `href="/cesium/1.145.0/Widgets/widgets.css"` and
+  `/assets/index-*.js` embeds `/cesium/1.145.0/`; `static/cesium` holds only
+  the `1.145.0` directory (21.6 MiB, 392 files, 110 Workers) and the old
+  `/cesium/Cesium.js` path is **404**; `config.json` routes[0] is
+  `/cesium/1.145.0/(.*)` → `public, max-age=31536000, immutable`;
+  `npm run check:deploy` 18/18; `npm test` 338 tests, 334 pass, 0 fail,
+  4 skipped. **Production** (1 Jan 2027 09:28 SGT,
+  `curl -sI https://gods-eye-view-grok.vercel.app/cesium/1.145.0/Cesium.js`)
+  → 200 `cache-control: public, max-age=31536000, immutable`, and `GET /`
+  links `/cesium/1.145.0/Widgets/widgets.css`.
 - 3D models under `public/models` and `/assets/*` keep their existing cache
   behaviour; this change only pins and marks the Cesium tree.
-
-### Stage 3 — Deploy
-
-Acceptance checks:
-- Vercel project `gods-eye-view-grok` created in team `kytosyns-projects` (no
-  paid add-ons), production + preview URLs recorded in README.
-- `/api/*` verified on the deployed Node function: OpenSky, adsb.lol, Overpass,
-  CelesTrak, launches respond 200; keyed feeds return honest 503 payloads.
-- No runtime filesystem writes in production (Overpass disk cache under
-  `.gev-cache/` must be disabled or redirected on Vercel).
-- AISStream (long-lived WebSocket) is not viable in a serverless function —
-  either poll a keyless AIS source per request or run the vessel relay elsewhere.
-- Cesium static assets present in the deployed build under the version-pinned
-  path (`public/cesium/<cesium-version>/` is copied from `node_modules` during
-  build and served as `/cesium/<cesium-version>/` with
-  `Cache-Control: public, max-age=31536000, immutable`; confirm on Vercel with
-  `curl -sI https://gods-eye-view-grok.vercel.app/cesium/<version>/Cesium.js`).
-- `startup.sh` (hardcoded `/workspace`) either fixed to be repo-relative or
-  removed once Vercel is the deployment of record.
-- `npm run check:deploy` passes on the built `.vercel/output` (CI step after
-  `npm run build`) — config routes, Cesium bundle ≥ 20 MiB, SSR entrypoint, and
-  the `GET /` + `/api/geocode` + `/api/firms` contract on the booted function
-  with no runtime writes to the checkout or deployment tree.
-- Every keyless upstream proxy mount is rate limited (CoS review cycle 2,
-  card `t_ad7a76e6`) — see the table below.
 
 #### Keyless proxy rate limits (card `t_ad7a76e6`)
 
@@ -491,24 +530,39 @@ Still unthrottled and out of this table: `/api/radio`
 (radio-browser.info directory) and `/api/tomtom` (keyless, already under its
 own daily budget governor).
 
-### Stage 4 — Docs
+### Stage 4 — Docs — shipped (PR #19); root `LICENSE` proposed in PR #17
+
+Shipped on this tree (PR #19, `bot/t_1c391c47`, CoS review cycle 7):
+
+- **`README.md`** — what it is, mandate, public data source table, keyless vs
+  optional keys, local dev, deploy, licence, attribution, community link.
+- **`docs/DATA_SOURCES.md`** — machine-readable index of every public source
+  with licence and attribution, matching `gev/src/data/dataCredits.js`.
+- **`docs/ARCHITECTURE.md`** — TanStack shell ↔ `gev/` split, proxy wiring in
+  dev vs production, build pipeline (Cesium assets, Nitro/Vercel output).
+- **Stale doc pointers removed** — the 8 dangling `docs/*.md` pointers in
+  tracked source comments are gone (`docs/superpowers/…` and `docs/plans/…`
+  paths cited in a few comments are upstream design notes, not shipped here).
 
 Acceptance checks:
+
 - `README.md`: what it is, mandate, public data sources table, keyless vs
   optional keys, local dev, deploy, licence, attribution, community/feedback
-  channel.
+  channel — **done (PR #19)**.
 - `DATA_SOURCES.md`: machine-readable index of every source with licence and
-  attribution, referenced by `gev/src/data/dataCredits.js` today but **missing
-  from the repo**; in-app credit lightbox matches it.
-- Root `LICENSE` (MIT, upstream God's Eye View — Bilawal Sidhu) plus
+  attribution; in-app credit lightbox matches it — **done (PR #19)**.
+- Root `LICENSE` (MIT, upstream God's Eye View — Bilawal Sidhu + Kytosyn
+  Technologies rebuild attribution) — **proposed in PR #17**, plus
   `THIRD-PARTY-NOTICES` covering ODbL/CC BY-NC-SA/CC BY 4.0 data and models
-  (`public/models/README.md` already documents the 3D models).
+  (`public/models/README.md` already documents the 3D models) — still to write.
 - `docs/ARCHITECTURE.md`: TanStack shell ↔ `gev/` split, proxy wiring in dev vs
-  production, build pipeline (Cesium assets, Nitro/Vercel output).
+  production, build pipeline (Cesium assets, Nitro/Vercel output) — **done
+  (PR #19)**.
 
-### Stage 5 — Polish
+### Stage 5 — Polish — not started
 
 Acceptance checks:
+
 - Mobile 390×844: no horizontal overflow, touch targets usable, HUD legible.
 - Keyed-layer states surfaced in the UI (not just in JSON); loading and error
   states honest ("no live vessels — feed not configured").
@@ -529,7 +583,7 @@ and repo (`t_75efc41f`), the keyless `/api/geocode` proxy extracted into
 (`t_06aeccd8`), and `scripts/check-deploy-artifact.mjs` wired into CI after
 `npm run build` (`t_c2096f2c`).
 
-### Cycle 2 — keyless public web-info search (`/api/wiki`), card `t_0ce51873`
+### Cycle 2 — keyless public web-info search (`/api/wiki`), PR #7
 
 Mandate gap closed: open search was place-name geocoding only. There is now a
 keyless endpoint that resolves a free-text query to public-encyclopedic
@@ -553,7 +607,8 @@ information — what/who it is, and where it is.
   256 KiB summary); per-client + global rate limit via `makeRateLimiter`
   (60/min, globalMax 240) → 429 + `Retry-After: 10`; every upstream failing →
   503 JSON `{results: []}`; outbound `User-Agent` is the Kytosyn repo identity
-  `GEOCODE_USER_AGENT` (`GodsEyeView/0.1 (+https://github.com/Kytosyn/gods-eye-view-grok)`).
+  `GEOCODE_USER_AGENT` (`GodsEyeView/0.1 (+https://github.com/Kytosyn/gods-eye-view-grok)`),
+  superseded by PR #10 once merged.
 - **Client fallback** — `gev/src/locations.js::searchAndFlyTo` calls
   `/api/wiki?q=&limit=5` only when the keyless place geocode returns no hit and
   no Google key is configured. `pickWikiFlyTarget(results)` (pure, in
@@ -565,85 +620,162 @@ information — what/who it is, and where it is.
   added to `gev/src/data/dataCredits.js`.
 - **Smoke check** — `api_wiki_keyless_search` in `scripts/api-smoke.mjs`
   (`/api/wiki?q=Rotterdam` → 200, ≥1 row, a row with finite lat/lon within
-  0.3° of 51.9, 4.48). `test:api` is now 15 checks.
+  0.3° of 51.9, 4.48). `test:api` is 15 checks.
 - **Tests** — `gev/src/data/wikiSearch.test.mjs` (19 tests) and
   `gev/src/data/wikiProxy.test.mjs` (16 HTTP contract tests over a real
   `node:http` server with a stubbed upstream).
-
-Verified (1 Jan 2027, this checkout; dev `:8083` + built Nitro function `:8094`,
-`VERCEL=1`):
-
-| Check | Result |
-|---|---|
-| `npm test` | **pass — 330 tests, 324 pass, 0 fail, 6 skipped** (189 scripts, 86 gev [was 51], 55 ts; baseline before this card 295 / 289 / 6) |
-| `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
-| `npm run build` | pass; `.vercel/output` re-emitted |
-| `GET /api/wiki?q=Rotterdam&limit=3` (dev) | 200, provider `wikidata`, Q34370 Rotterdam 51.92, 4.48 + Q2680952 51.95, 4.4167 + Q105619817 info hit (`lat`/`lon` null); repeat request `X-Wiki-Cache: HIT` |
-| `GET /api/wiki?q=Rotterdam` (built function via Nitro bridge) | 200 JSON with `content-type`, `cache-control: public, max-age=300`, `x-wiki-cache`; `?q=` → 400; POST → 405 |
-| `?q=` → 400 `{error}`; `POST` → 405; sentence + emoji query → 200 `results: []`; 400-char `q` → 200 truncated to 160 | pass |
-| `npm run test:api -- --url http://127.0.0.1:8083` (dev) | 14/15 — `api_wiki_keyless_search` PASS (`provider wikidata, rows 5, located Rotterdam @ 51.92,4.48`); only `cesium_static_assets` 404 (dev does not copy `public/cesium`) |
-| `npm run test:api -- --url http://127.0.0.1:8094` (built function) | **15/15 pass** |
 
 Note: Wikidata answers almost every English query, so the Wikipedia secondary
 source is rarely reached live on the running server; its path is covered by the
 unit tests. Wikipedia opensearch descriptions are often empty, so the REST
 summary supplies them for the top 3 rows.
 
-## Current gaps (as of 2027-01-01)
+### Cycle 6 — Cesium asset version pin + immutable caching, PR #18 (`t_b5039610`)
+
+Cesium was served from the unversioned `/cesium/*` path with
+`cache-control: public, max-age=0, must-revalidate` (measured on production
+main `7990779`): every page load revalidated up to 392 URLs including the 6 MB
+`Cesium.js`. The tree now lives at `/cesium/<cesium-version>/` and is served
+`public, max-age=31536000, immutable` from both `vercel.json` headers and the
+Nitro `routeRules` entry that lands in `.vercel/output/config.json` ahead of
+the filesystem handle. `check:deploy` gained `cesium_version_resolved`,
+`cesium_unversioned_path_absent`, `cesium_immutable_header_route` and
+`cesium_versioned_document_base` (18/18), `api-smoke` `cesium_static_assets`
+now reads the versioned base from the served document, and
+`scripts/cesium-version-pin.test.mjs` (8 tests) guards the source rules. Full
+detail in the Stage 3 "Cesium asset caching" block above.
+
+### Rate-limit guard for the keyless proxies, PR #9 (cards `t_ad7a76e6` / `t_a0527bef`)
+
+`gev/src/data/keylessProxyGuard.js` rate-limits the 11 remaining keyless
+`/api/*` mounts (fixed 60 s window per viewer plus a global backstop; over-limit
+→ HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`) and
+`clientKey(req, env)` in `gev/src/data/proxyHttp.js` is deployment-aware so on
+Vercel the bucket is the platform client IP (`x-vercel-forwarded-for`, then
+`x-real-ip`) instead of the shared edge socket address. `check:deploy` is
+unchanged (18/18 on the merged tree); `npm test` rose to 356 tests (104 gev).
+Table, contract and tests: the Stage 3 "Keyless proxy rate limits" block above.
+
+### Cycle 7 — root README, DATA_SOURCES and ARCHITECTURE docs, PR #19 (`t_1c391c47`)
+
+Added `README.md`, `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` and removed
+the dangling `docs/*.md` source-comment pointers; `npm test` stayed at
+338 tests / 334 pass / 0 fail / 4 skipped, `check:deploy` 18/18. Detail in the
+Stage 4 block above.
+
+Asks from cycles 3–5, the rest of cycle 6 and cycle 8+ are open as PRs #8,
+#10–#13, #15–#17 (see the status snapshot); they are documented here once
+merged.
+
+## Current gaps (as of 2027-01-01 09:40 SGT, restack base `98019e6` = `main` `585216a` + #9 + #19)
 
 1. **Docs (CoS review cycle 7, card `t_1c391c47`).** Root `README.md`,
    `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` added; stale `docs/*.md`
    pointers in code comments removed. Root `LICENSE` is in PR #17; CI
    (`.github/workflows/ci.yml`) is in the repo. `docs/superpowers/…` and
    `docs/plans/…` design-note paths cited in a few comments are upstream design
-   notes and are not shipped in this repo.
+   notes and are not shipped in this repo. `THIRD-PARTY-NOTICES` is still open.
 2. ~~**`npm test` fails on a clean clone (16/195).**~~ **Fixed in Stage 2** —
-   green on a clean clone: 338 tests, 332 pass, 0 fail, 6 skipped before a
+   green on a clean clone: 356 tests, 350 pass, 0 fail, 6 skipped before a
    build (4 after `npm run build`).
-3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
-   (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
-   geocode and voice reverse-geocode fall back to it when no Google key is set.
-4. ~~**Vessel / tanker tracking is dark keyless.**~~ **Fixed in Stage 1** —
-   `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea) keyless
-   and keeps AISStream when `AISSTREAM_API_KEY` is set. Coverage is
-   Baltic-only keyless; global coverage still needs the AISStream key.
-5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
-   `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
-   console error.
-6. **No Vercel project yet** — Stage 3 made the repo deploy-ready (`vercel.json`,
-   serverless cache root, adapter fixes, `test:api`); creating the project in
-   team `kytosyns-projects` is one dashboard import for Eddy (no Vercel
-   credentials on this host).
-7. ~~**Runtime-write assumptions.**~~ **Fixed in Stage 3** — disk caches
-   redirect to `os.tmpdir()/gev-cache` on Vercel/Lambda (`GEV_CACHE_DIR`
-   overrides), the realtime debug log no-ops on serverless, and `startup.sh` is
-   repo-relative. `scripts/browser-smoke.mjs` (the inherited sandbox helper)
-   still assumes `/workspace`; `scripts/globe-smoke.mjs` is the repo-runnable one.
-8. ~~**Sandbox-harness artefacts committed**~~ **Fixed in CoS review cycle 1**
-   (card t_75efc41f): `AGENTS.md`, the Grok branding injector, `public/__grok/`
-   install chrome and `<PreviewHostBridge />` are removed; the head chrome is
-   `scripts/pwa-chrome-plugin.mjs` + `scripts/pwa-chrome-shared.mjs` +
-   `server/middleware/pwa-chrome.ts` serving `/manifest.webmanifest`.
-9. **Repo-runnable browser QA still missing.** Stage 1 browser checks ran from
-   Playwright in this session against dev :8080 and the built preview :8081,
-   but the script lives outside the repo and `scripts/browser-smoke.mjs` still
-   requires output paths under `/workspace` — Stage 2 adds one that runs from
-   the repo.
-10. **Two GEV unit tests not wired into `npm test`**
-    (`gev/src/bootCache.test.mjs`, `gev/src/bootDebugBar.test.mjs`).
-11. **Very large single-file sources** (`gev/vite.config.js` 7.7k lines,
-    `gev/style.css` 261 KB): maintenance risk for the polish stage; no
-    functional blocker today.
+3. **Global vessel coverage is keyed.** Keyless AIS is Baltic Sea only
+   (Fintraffic Digitraffic); global tanker/ship tracking needs
+   `AISSTREAM_API_KEY` (free sign-up — needs Eddy's OK) or accepting
+   Baltic-only keyless coverage.
+4. **Optional operator keys are not configured on the deployment** — NASA FIRMS
+   (active fires show "KEY REQUIRED" keyless), Google Maps, Cesium ion, TomTom,
+   OpenAI. Everything degrades honestly without them.
+5. **`/api/opensky` from the Vercel deployment stalls intermittently.** On
+   `585216a` a direct probe at 09:28 SGT returned 200 aircraft states, but
+   `npm run test:api` reported `api_opensky_aircraft` 502 at 09:31 and 09:33
+   SGT. Open PR #15 bounds the fetch and returns a labelled
+   `503 {degraded:true}` instead of an opaque 502.
+6. **Production `/` still serves `og:type "x:game"`** (not a valid Open Graph
+   type; `og:image` unused) on `585216a` — fixed by open PR #17
+   (`og:type "website"`, canonical `og:url`/`og:image`, `GET /robots.txt`).
+7. **Live-URL checks are not CI gates.** CI runs typecheck, lint, build,
+   `check:deploy` and `npm test`; `npm run test:api` and `npm run test:browser`
+   need a running dev server, built function or deployment and are run manually.
+8. **Very large single-file sources** (`gev/vite.config.js` ~7.9k lines,
+   `gev/style.css` 9,750 lines / ~261 KB): maintenance risk for the polish
+   stage; no functional blocker today.
 
 ## Open decisions for Eddy
 
-- Vessel tracking path: the keyless Fintraffic Digitraffic Baltic Sea feed is
-  live (Stage 1). Global coverage still needs a free AISStream key (sign-up
-  needs Eddy's OK) — or accept Baltic-only keyless coverage.
-- ~~Public branding: on a public Kytosyn deployment, keep or remove the Grok App
-  Builder chrome (branding pill, `/__grok/` install page, sandbox `AGENTS.md`)?~~
-  **Resolved** (CoS review cycle 1, card t_75efc41f): removed — the product ships
-  its own manifest, icons and head chrome.
-- Optional operator keys: Google Maps (search/Place/Street View), Cesium ion
-  (Bing photoreal), NASA FIRMS (fires), TomTom (traffic tiles) — which, if any,
-  should the deployed site carry?
+- **Global vessel tracking**: the keyless Fintraffic Digitraffic Baltic Sea feed
+  is live. Global coverage needs a free AISStream key (sign-up needs Eddy's OK)
+  — or accept Baltic-only keyless coverage.
+- **Optional operator keys on the deployed site**: Google Maps
+  (search/Place/Street View), Cesium ion (Bing photoreal), NASA FIRMS (fires),
+  TomTom (traffic tiles), OpenSky OAuth (aircraft) — which, if any, should the
+  deployed site carry? They are Vercel project environment variables, no code
+  change.
+- ~~**Vercel project**: not created yet.~~ **Resolved**: the Vercel project
+  `kytosyns-projects/gods-eye-view-grok` exists and `main` `585216a` is
+  deployed at https://gods-eye-view-grok.vercel.app (see the status snapshot);
+  `main` after #9/#19 merges redeploys on push.
+- ~~**Public branding**: keep or remove the Grok App Builder chrome on a public
+  Kytosyn deployment?~~ **Resolved** (CoS review cycle 1, card `t_75efc41f`):
+  removed — the product ships its own manifest, icons and head chrome.
+
+## History — superseded snapshots (do not read as current state)
+
+Everything below records earlier states of the repo; the current numbers are in
+"Status snapshot" and "Current gaps" above.
+
+- **Pre-Stage-2 baseline (Stage 1 checkout, before PR #1)**: `npm test` fail —
+  195 tests, 179 pass, 16 fail (sandbox-only `.grok` fixtures); `npm run lint`
+  1 pre-existing error + 1 warning; browser render check not run; one console
+  error `https://grok.com/grok-app-builder/extensions.js` blocked (the branding
+  injector, removed in PR #4).
+- **Stage 1 / Stage 2 working notes**: "`git push` to
+  `Kytosyn/gods-eye-view-grok` — blocked by the Hermes single-query approval
+  guard in this unattended session; commits are local" and "CI workflow has not
+  run on GitHub yet (it runs on the first push)." Both superseded: PRs #1–#7
+  and #18 are merged and CI `verify` runs on GitHub, green on the PRs and on
+  `main`.
+- **Stage 2 verification (then branch checkout)**: `npm test` pass — 280 tests,
+  278 pass, 0 fail, 2 skipped; `test:browser` 13/13 on dev and built preview.
+- **Stage 3 verification (then branch checkout)**: `npm test` pass — 287 tests,
+  285 pass, 0 fail, 2 skipped; `check:deploy` 14/14 (negative proof: empty
+  `VERCEL_OUTPUT_DIR` → 13 named failures); `test:api` 14/14 on dev and on the
+  built function (`srvx`, `VERCEL=1`, cache landing in `os.tmpdir()/gev-cache`);
+  `test:browser` 13/13.
+- **Cycle 2 verification (PR #7 branch, no `.vercel/output`)**: `npm test` pass
+  — 330 tests, 324 pass, 0 fail, 6 skipped; `test:api` 15/15 on the built
+  function; `test:api` 14/15 on dev (only `cesium_static_assets` 404 because dev
+  does not copy `public/cesium`).
+- **Status snapshot at `2777016` (CoS review cycle 5, PR #14 first cut)**:
+  `npm test` 330 tests, 326 pass, 0 fail, 4 skipped; `check:deploy` 14/14;
+  `test:api` 15/15 on the built function.
+- **Cycle 6 verification (PR #18 branch, merged on `585216a`)**: `npm test` 338
+  tests, 334 pass, 0 fail, 4 skipped after build (332 pass / 6 skipped without a
+  build); `check:deploy` 18/18; `typecheck` / `lint` clean; `test:api` 15/15 vs
+  dev (:8085) with `cesium_static_assets` PASS; the bare `srvx --static` port
+  fails that check because it does not apply `config.json` header routes.
+- **Restack base `98019e6` (`585216a` + PR #9 + PR #19)**: `npm test` 356
+  tests, 352 pass, 0 fail, 4 skipped after build (350 pass / 6 skipped without
+  a build); `check:deploy` 18/18; `typecheck` / `lint` / `build` clean.
+- **Resolved gaps from the earlier gap list**:
+  - Gap 1 (formerly "No README, no docs/, no root LICENSE, no CI") — CI
+    (`.github/workflows/ci.yml`), `docs/ROADMAP.md` and (PR #19) `README.md`,
+    `docs/DATA_SOURCES.md`, `docs/ARCHITECTURE.md` now exist;
+    `THIRD-PARTY-NOTICES` is still open and the root `LICENSE` is proposed in
+    open PR #17 (Current gaps item 1).
+  - Gap 2 ("`npm test` fails on a clean clone (16/195)") — fixed in Stage 2;
+    a clean clone now reports 356 tests / 350 pass / 0 fail / 6 skipped without
+    a build.
+  - Gap 3 (keyless search broken) — fixed in Stage 1 (`/api/geocode`).
+  - Gap 4 (vessel/tanker tracking dark keyless) — fixed in Stage 1 (Digitraffic
+    Baltic Sea keyless; AISStream retained when keyed).
+  - Gap 5 (NASA FIRMS dark keyless) — fixed in Stage 1 (200 `no_key` payload).
+  - Gap 7 (runtime-write assumptions) — fixed in Stage 3 (serverless cache root,
+    debug-log no-op, repo-relative `startup.sh`).
+  - Gap 8 (sandbox-harness artefacts committed) — fixed in CoS review cycle 1 /
+    PR #4 (chrome stripped; product manifest chrome).
+  - Gap 9 (repo-runnable browser QA missing) — fixed in Stage 2
+    (`scripts/globe-smoke.mjs`, `npm run test:browser`).
+  - Gap 10 (two GEV unit tests not wired into `npm test`) — wired in Stage 2.
+- **Old deploy unblock note**: "Vercel → team `kytosyns-projects` → Add New →
+  Project → import `Kytosyn/gods-eye-view-grok`" — the project exists now.
+- **Old platform-chrome open item** — resolved in CoS review cycle 1 (PR #4).
