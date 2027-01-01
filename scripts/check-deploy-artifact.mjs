@@ -545,6 +545,68 @@ async function main() {
     };
   });
 
+  await runCheck("ais_ws_transport_bundled", () => {
+    // The Open Waters AIS proxy needs a WebSocket client with terminate();
+    // Node's built-in WebSocket has none. Vercel runs the function from
+    // /var/task with no repo node_modules above it, so `ws` must be inside the
+    // function output (bundled via noExternals in vite.config.ts). Before the
+    // fix the lazily createRequire()'d package was absent and production
+    // reported Open Waters as "unsupported" with zero vessels.
+    const files = [];
+    const stack = [funcDir];
+    while (stack.length) {
+      const dir = stack.pop();
+      let entries = [];
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+          continue;
+        }
+        if (!entry.isFile() || !/\.(m?js|cjs)$/.test(entry.name)) continue;
+        let text = "";
+        try {
+          text = readFileSync(full, "utf8");
+        } catch {
+          continue;
+        }
+        files.push({ rel: relative(funcDir, full), full, text });
+      }
+    }
+    const wsFiles = files.filter((file) => file.text.includes("Sec-WebSocket-Key"));
+    const proxyHosts = files.filter((file) => file.text.includes("aisWebSocketImpl"));
+    const linked = [];
+    for (const host of proxyHosts) {
+      if (host.text.includes("Sec-WebSocket-Key")) {
+        linked.push(`${host.rel} (inlined)`);
+        continue;
+      }
+      for (const match of host.text.matchAll(/from\s+["']([^"']+\.mjs)["']/g)) {
+        const target = resolve(dirname(host.full), match[1]);
+        if (!existsSync(target)) continue;
+        if (relative(funcDir, target).startsWith("node_modules")) continue;
+        const targetText = readFileSync(target, "utf8");
+        if (targetText.includes("Sec-WebSocket-Key")) linked.push(`${host.rel} → ${relative(funcDir, target)}`);
+      }
+    }
+    const ok = wsFiles.length > 0 && proxyHosts.length > 0 && linked.length > 0;
+    let detail;
+    if (!proxyHosts.length) detail = "no function chunk carries the AIS WebSocket proxy — cannot verify its transport";
+    else if (!wsFiles.length) detail = `ws is not bundled in the function (no Sec-WebSocket-Key in ${files.length} files); add noExternals for ws + a static ws import`;
+    else if (!linked.length) detail = `ws bundle ${wsFiles.map((f) => f.rel).join(", ")} is not imported by the AIS proxy chunk (${proxyHosts.map((f) => f.rel).join(", ")})`;
+    else detail = `ws bundled in ${wsFiles.map((f) => f.rel).join(", ")}; AIS proxy ${linked.join(", ")}`;
+    return {
+      ok,
+      detail,
+      measured: { wsFiles: wsFiles.map((f) => f.rel), proxyHosts: proxyHosts.map((f) => f.rel), linked },
+    };
+  });
+
   // --- 4. boot the built function and assert its HTTP contract -----------
   const before = writeWatch(outputRoot);
   const boot = await runCheck("server_function_boots", () => bootFunction(outputRoot));

@@ -78,13 +78,19 @@ The proxies are designed to stay inside each upstream's public limits:
 - **Fintraffic Digitraffic** — requires `Accept-Encoding: gzip`; vessel
   positions are cached 20 s fresh / 10 min stale, vessel metadata 6 hours.
 - **Open Waters AIS** — free personal plan: 2 streams, 50 messages/second,
-  subscription area up to 400 sq deg (~20 by 20 degrees). The proxy keeps ONE
-  shared stream, follows the viewer's region (bounds sent as `lat`/`lon`,
-  clamped to the limit; bounded Singapore default when absent), sends an
-  identifying User-Agent (`GodsEyeView/0.1 (ais-proxy; +repo)`), re-subscribes
-  on the same socket when the viewer moves (throttled 30 s) and closes the
-  socket after 120 s without requests so warm serverless instances free their
-  slot. Rows older than 30 min are dropped.
+  subscription area up to 400 sq deg (~20 by 20 degrees). In the long-lived
+  dev/preview server the proxy keeps ONE shared stream, follows the viewer's
+  region (bounds sent as `lat`/`lon`, clamped to the limit; bounded Singapore
+  default when absent), sends an identifying User-Agent (`GodsEyeView/0.1
+  (ais-proxy; +repo)`), re-subscribes on the same socket when the viewer moves
+  (throttled 30 s) and closes the socket after 120 s without requests. On
+  Vercel serverless (`VERCEL=1`) each cache-miss request opens ONE stream,
+  waits a bounded 4 s for the first vessel messages (1.2 s settle after the
+  first message, 60-vessel early exit), terminates the stream to free the slot,
+  and caches the snapshot 20 s; a failed collection cools down 30 s instead of
+  re-streaming per request. Rows older than 30 min are dropped. The `ws`
+  transport is bundled into the function (`noExternals` in `vite.config.ts`),
+  so the deployment never depends on repo `node_modules`.
 - **Pelyr** — free plan: 2 streams, 10 boxes / 3.5M km², 2 REST requests/min,
   1,000 vessels per response. The proxy uses REST only (`GET /v1/vessels`,
   one clamped viewer box, `max=1000`), caches the snapshot 30 s, shares

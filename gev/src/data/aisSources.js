@@ -438,7 +438,12 @@ export function buildMultiSourceAisPayload({ sources = [], maxRows = 12000, now 
   const rows = deduped.slice(0, limit);
   const status = overallStatus(sourceEntries);
   const active = sourceEntries.filter((entry) => entry.status !== 'disabled' && entry.status !== 'missing-key' && entry.status !== 'missing-token');
-  const labelList = active.length ? active : sourceEntries;
+  // The combined layer label names only sources that actually deliver: live, or
+  // carrying rows. An unreachable source (e.g. Open Waters "unsupported" with 0
+  // rows) must not make the layer read as if it contributed — its real status
+  // is reported per source in `sources[]` and in the layer coverage notice.
+  const contributing = sourceEntries.filter((entry) => entry.rowCount > 0 || entry.status === 'live');
+  const labelList = contributing.length ? contributing : (active.length ? active : sourceEntries);
   const sourceLabel = labelList.map((entry) => entry.label).join(' + ') || 'Live AIS';
   const regionsText = sourceEntries
     .filter((entry) => entry.region)

@@ -45,6 +45,12 @@ import {
 import { filterTrailing24h, parseFirmsCsv } from './src/data/firmsCsv.js';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+// Statically imported so Nitro traces and bundles it into the deployed
+// serverless function: Vercel's /var/task layout contains only the function
+// directory, so a runtime-only createRequire('ws') found nothing there and the
+// Open Waters AIS source reported "unsupported". noExternals: ["ws"] in
+// vite.config.ts inlines the package into the function chunk.
+import NodeWebSocket from 'ws';
 import { normalizeRadioCountryInput } from './src/data/radioCountry.js';
 import {
   normalizeRegionalArticles,
@@ -1353,6 +1359,28 @@ const AISSTREAM_STALE_MS = 30 * 60 * 1000;
 const OPENWATERS_IDLE_MS = 120_000;
 /** Minimum gap between re-subscriptions when the viewer moves (connection reuse). */
 const OPENWATERS_RESUBSCRIBE_MIN_MS = 30_000;
+/**
+ * Serverless (Vercel) Open Waters collection.
+ *
+ * On Vercel the function instance can be frozen as soon as the response is
+ * sent, so a long-lived stream cannot be relied on. Each cache-miss request
+ * opens ONE stream, waits a bounded time for the first vessel messages, then
+ * terminates it (the free plan allows 2 streams per account — a warm instance
+ * holding one would starve others) and caches the snapshot briefly so follow-up
+ * polls reuse it instead of opening another stream.
+ */
+/** Hard cap on how long one serverless request waits for initial vessels. */
+const OPENWATERS_INITIAL_WAIT_MS = 4_000;
+/** Once a first vessel message arrives, collect for at most this long. */
+const OPENWATERS_INITIAL_SETTLE_MS = 1_200;
+/** Enough vessels to answer without waiting out the settle window. */
+const OPENWATERS_INITIAL_TARGET_ROWS = 60;
+/** How long a successful serverless snapshot is reused before re-collecting. */
+const OPENWATERS_SERVERLESS_CACHE_MS = 20_000;
+/** Cooldown before a failed serverless collection opens another stream. */
+const OPENWATERS_SERVERLESS_RETRY_MS = 30_000;
+/** Poll interval while waiting for the socket's first messages. */
+const OPENWATERS_WAIT_POLL_MS = 50;
 /** Pelyr REST snapshot cache (Free plan: 2 requests/minute → ≥30 s between calls). */
 const PELYR_REST_CACHE_MS = PELYR_REST_MIN_INTERVAL_MS;
 const PELYR_STALE_MS = 10 * 60_000;
@@ -1383,6 +1411,19 @@ let _openWatersRegion = null;
 let _openWatersLastRequestAt = 0;
 /** Epoch-ms of the last region change pushed onto the open socket. */
 let _openWatersResubscribedAt = 0;
+/**
+ * Last successful serverless Open Waters snapshot:
+ * `{key, region, rows, entry, fetchedAt, lastMessageAt}`.
+ * @type {{key: string, region: Object, rows: Array<Object>, entry: Object, fetchedAt: number, lastMessageAt: number|null}|null}
+ */
+let _openWatersServerlessCache = null;
+/** Single in-flight serverless collection (one stream per instance at a time). */
+/** @type {{key: string, promise: Promise<Object>}|null} */
+let _openWatersServerlessInFlight = null;
+/** Epoch-ms before which a failed serverless collection will not retry. */
+let _openWatersServerlessBackoffUntil = 0;
+/** Last serverless collection failure: `{status, error}`. @type {{status: string, error: string|null}|null} */
+let _openWatersServerlessLastFailure = null;
 /** @type {{key: string, region: Object, rows: Array<Object>, fetchedAt: number, truncated: boolean}|null} */
 let _pelyrCache = null;
 /** @type {{key: string, promise: Promise<Object>}|null} */
@@ -3218,6 +3259,10 @@ export function _resetAisLiveStateForTest() {
   _openWatersRegion = null;
   _openWatersLastRequestAt = 0;
   _openWatersResubscribedAt = 0;
+  _openWatersServerlessCache = null;
+  _openWatersServerlessInFlight = null;
+  _openWatersServerlessBackoffUntil = 0;
+  _openWatersServerlessLastFailure = null;
   _aisStreamVessels.clear();
   _aisStreamStatic.clear();
   _aisStreamTracks.clear();
@@ -5337,12 +5382,197 @@ function pelyrAttributionText() {
   return `${PELYR_ATTRIBUTION}; source credits: ${PELYR_REQUIRED_SOURCE_CREDITS.join('; ')}`;
 }
 
+/** Milliseconds env override (0 allowed), falling back when unset/invalid. */
+function openWatersMsEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/** True when the process is a Vercel serverless function instance. */
+function isServerlessRuntime() {
+  return Boolean(process.env.VERCEL);
+}
+
+/** Map one watchdog snapshot to the per-source entry /api/ais-live carries. */
+function openWatersEntryFromFeed(base, feed, region) {
+  return {
+    ...base,
+    status: feed.status === 'open' ? 'live' : feed.status,
+    region,
+    error: feed.error ?? null,
+    lastMessageAt: feed.lastMessageAt ?? null,
+    silentForMs: feed.silentForMs ?? null,
+    reconnectAttempt: feed.reconnectAttempt ?? 0,
+    nextAttemptAt: feed.nextAttemptAt ?? null,
+    watchdog: feed.watchdog || 'armed',
+  };
+}
+
+/** Watchdog statuses during which waiting for the first vessel messages can still succeed. */
+const OPENWATERS_WAIT_ELIGIBLE = new Set(['idle', 'connecting', 'live', 'stale', 'open']);
+
+/**
+ * Wait a bounded time for the newly-opened Open Waters stream to deliver its
+ * first vessel messages.
+ *
+ * Returns early when enough vessels are cached, shortly after the first
+ * message arrives (so a sparse region does not stall the request), or as soon
+ * as the watchdog reports a terminal state (auth failure, retry backoff, no
+ * transport) — there is nothing left to wait for then.
+ */
+async function waitForOpenWatersInitialRows({ deadlineMs, settleMs, targetRows, pollMs }) {
+  const terminalWaitStates = new Set(['auth-failed', 'down', 'unsupported', 'missing-key', 'reconnecting']);
+  let rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+  let feed = aisStreamStatusSnapshot();
+  let firstRowAt = 0;
+  // The socket may already have delivered frames while ensure() ran.
+  if (rows.length > 0) firstRowAt = Date.now();
+  while (true) {
+    if (rows.length >= targetRows) break;
+    if (firstRowAt && Date.now() - firstRowAt >= settleMs) break;
+    if (terminalWaitStates.has(feed.status) || !OPENWATERS_WAIT_ELIGIBLE.has(feed.status)) break;
+    if (Date.now() >= deadlineMs) break;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    feed = aisStreamStatusSnapshot();
+    rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+    if (rows.length > 0 && !firstRowAt) firstRowAt = Date.now();
+  }
+  return { rows, feed };
+}
+
+/** Fresh (or recently stale) serverless snapshot for the requested region, or null. */
+function serverlessCachedOpenWaters(requestedRegion, now) {
+  const cache = _openWatersServerlessCache;
+  if (!cache) return null;
+  const sameBox = regionsEqual(cache.region, requestedRegion)
+    || regionContains(cache.region, requestedRegion);
+  if (!sameBox) return null;
+  const age = now - cache.fetchedAt;
+  if (age <= openWatersMsEnv('OPENWATERS_SERVERLESS_CACHE_MS', OPENWATERS_SERVERLESS_CACHE_MS)) {
+    return {
+      rows: cache.rows,
+      entry: {
+        ...cache.entry,
+        // A cached snapshot with rows is the live feed for this cache window.
+        status: cache.rows.length ? 'live' : cache.entry.status,
+        error: cache.rows.length ? null : cache.entry.error,
+        silentForMs: cache.rows.length ? 0 : cache.entry.silentForMs,
+      },
+      cached: true,
+    };
+  }
+  // Expired cache: serve it as an explicit stale snapshot while re-collecting
+  // is backed off, instead of dropping vessels the viewer can still use.
+  if (cache.rows.length && age <= AISSTREAM_STALE_MS && now < _openWatersServerlessBackoffUntil) {
+    return {
+      rows: cache.rows,
+      entry: {
+        ...cache.entry,
+        status: 'stale',
+        error: _openWatersServerlessLastFailure?.error
+          || 'Open Waters snapshot cached — waiting for the next stream collection',
+        silentForMs: age,
+      },
+      cached: true,
+    };
+  }
+  return null;
+}
+
+/**
+ * One serverless collection: open the single stream for this instance, wait a
+ * bounded time for initial vessels, snapshot, then terminate the socket.
+ */
+async function runServerlessOpenWatersCollection(region, key, base) {
+  const startedAt = Date.now();
+  // Fresh subscription: this socket is opened for this collection only, so
+  // older rows must not be mistaken for fresh positions (or end the wait).
+  _openWatersRegion = region;
+  clearOpenWatersCache();
+  _openWatersLastRequestAt = startedAt;
+  try {
+    ensureAisStreamConnection();
+    const { rows, feed } = await waitForOpenWatersInitialRows({
+      deadlineMs: startedAt + openWatersMsEnv('OPENWATERS_INITIAL_WAIT_MS', OPENWATERS_INITIAL_WAIT_MS),
+      settleMs: openWatersMsEnv('OPENWATERS_INITIAL_SETTLE_MS', OPENWATERS_INITIAL_SETTLE_MS),
+      targetRows: OPENWATERS_INITIAL_TARGET_ROWS,
+      pollMs: OPENWATERS_WAIT_POLL_MS,
+    });
+    const entry = openWatersEntryFromFeed(base, feed, region);
+    const finishedAt = Date.now();
+    if (rows.length > 0) {
+      _openWatersServerlessCache = {
+        key,
+        region,
+        rows,
+        entry,
+        fetchedAt: finishedAt,
+        lastMessageAt: feed.lastMessageAt ?? null,
+      };
+      _openWatersServerlessBackoffUntil = 0;
+      _openWatersServerlessLastFailure = null;
+    } else {
+      _openWatersServerlessBackoffUntil = finishedAt
+        + openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_MS', OPENWATERS_SERVERLESS_RETRY_MS);
+      _openWatersServerlessLastFailure = {
+        status: entry.status === 'live' ? 'stale' : entry.status,
+        error: entry.error || 'Open Waters delivered no vessels in the collection window',
+      };
+    }
+    return { rows, entry };
+  } finally {
+    // Free the stream slot: the instance may be frozen after the response and
+    // the free plan allows 2 streams per account.
+    teardownIdleOpenWaters();
+  }
+}
+
+/** Serverless Open Waters collection with in-flight sharing, cache and backoff. */
+async function collectOpenWatersServerless(incoming, base) {
+  const requestedRegion = resolveOpenWatersSubscriptionRegion(incoming);
+  const key = regionKey(requestedRegion);
+  // Serialise collections on this instance: one Open Waters stream at a time.
+  while (_openWatersServerlessInFlight) {
+    try {
+      await _openWatersServerlessInFlight.promise;
+    } catch { /* the owning request reports its own failure */ }
+  }
+  const now = Date.now();
+  const cached = serverlessCachedOpenWaters(requestedRegion, now);
+  if (cached) return cached;
+  if (now < _openWatersServerlessBackoffUntil) {
+    const failure = _openWatersServerlessLastFailure;
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: failure?.status || 'down',
+        region: requestedRegion,
+        error: failure?.error || 'Open Waters stream cooling down after an upstream failure',
+        watchdog: 'serverless',
+      },
+      backedOff: true,
+    };
+  }
+  const promise = runServerlessOpenWatersCollection(requestedRegion, key, base);
+  _openWatersServerlessInFlight = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (_openWatersServerlessInFlight && _openWatersServerlessInFlight.promise === promise) {
+      _openWatersServerlessInFlight = null;
+    }
+  }
+}
+
 /**
  * Collect the Open Waters stream snapshot for a viewer request.
  * Never throws — a failed source reports its own status.
- * @returns {{entry: Object, rows: Array<Object>}}
+ * @returns {Promise<{entry: Object, rows: Array<Object>}>}
  */
-function collectOpenWatersSource(incoming) {
+async function collectOpenWatersSource(incoming) {
   const attribution = openWatersAttributionText();
   const base = {
     id: OPEN_WATERS_SOURCE_ID,
@@ -5364,23 +5594,16 @@ function collectOpenWatersSource(incoming) {
     };
   }
   try {
+    if (isServerlessRuntime()) {
+      return await collectOpenWatersServerless(incoming, base);
+    }
     const region = configureOpenWatersSubscription(incoming);
     ensureAisStreamConnection();
     const feed = aisStreamStatusSnapshot();
     const rows = aisStreamRows(AISSTREAM_CACHE_MAX);
     return {
       rows,
-      entry: {
-        ...base,
-        status: feed.status === 'open' ? 'live' : feed.status,
-        region,
-        error: feed.error ?? null,
-        lastMessageAt: feed.lastMessageAt ?? null,
-        silentForMs: feed.silentForMs ?? null,
-        reconnectAttempt: feed.reconnectAttempt ?? 0,
-        nextAttemptAt: feed.nextAttemptAt ?? null,
-        watchdog: feed.watchdog || 'armed',
-      },
+      entry: openWatersEntryFromFeed(base, feed, region),
     };
   } catch (error) {
     return {
@@ -5390,7 +5613,7 @@ function collectOpenWatersSource(incoming) {
         status: 'down',
         region: _openWatersRegion || OPEN_WATERS_DEFAULT_REGION,
         error: error?.message || 'Open Waters AIS error',
-        watchdog: 'armed',
+        watchdog: isServerlessRuntime() ? 'serverless' : 'armed',
       },
     };
   }
@@ -5597,8 +5820,12 @@ async function serveMultiSourceAis(incoming, res) {
     res.end(JSON.stringify(body));
   };
   const maxRows = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
-  const openWaters = collectOpenWatersSource(incoming);
-  const digitraffic = await collectDigitrafficSource();
+  // Run both collectors together: the serverless Open Waters wait must not add
+  // to the Digitraffic fetch time (client timeout is 10 s).
+  const [openWaters, digitraffic] = await Promise.all([
+    collectOpenWatersSource(incoming),
+    collectDigitrafficSource(),
+  ]);
   const collected = [
     { ...openWaters.entry, rows: openWaters.rows },
     { ...digitraffic.entry, rows: digitraffic.rows },
@@ -7064,7 +7291,9 @@ const GEV_REALTIME_TOOLS = [
 function aisWebSocketImpl() {
   if (_aisWebSocketImpl !== undefined) return _aisWebSocketImpl;
   try {
-    _aisWebSocketImpl = createRequire(import.meta.url)('ws');
+    _aisWebSocketImpl = typeof NodeWebSocket === 'function'
+      ? NodeWebSocket
+      : createRequire(import.meta.url)('ws');
   } catch (error) {
     _aisWebSocketImpl = null;
     console.warn('[AISStream] `ws` is unavailable; the live vessel feed is off.', error?.message || '');

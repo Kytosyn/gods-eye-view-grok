@@ -265,6 +265,66 @@ function buildChecks(baseUrl) {
       },
     },
     {
+      name: "api_ais_live_sources_honest",
+      async run() {
+        // Multi-source contract (Vercel production): each source reports its
+        // real status/rowCount and the combined label never names a source
+        // that is neither live nor carrying rows. Open Waters must actually
+        // deliver vessels when it reports live.
+        const r = await request(baseUrl, "/api/ais-live?maxRows=50&lat=1.29&lon=103.85", { timeoutMs: 60000 });
+        if (r.status !== 200 || !r.json) {
+          return { ok: false, detail: `status ${r.status}, non-JSON or no body` };
+        }
+        const sources = Array.isArray(r.json.sources) ? r.json.sources : null;
+        const label = String(r.json.sourceLabel ?? "");
+        if (!sources) {
+          // Keyless deployment: Digitraffic alone, no sources[] contract.
+          const ok = r.json.coverage?.keyless === true && /Digitraffic/.test(label);
+          return {
+            ok,
+            detail: `keyless deployment, sourceLabel ${JSON.stringify(label)}, coverage ${JSON.stringify(r.json.coverage?.region ?? null)}`,
+            measured: { keyless: true, sourceLabel: label },
+          };
+        }
+        const problems = [];
+        const summary = [];
+        for (const source of sources) {
+          const status = typeof source?.status === "string" ? source.status : "";
+          const rowCount = Number(source?.rowCount) || 0;
+          summary.push(`${source?.id}=${status || "?"}/${rowCount}`);
+          if (!status) problems.push(`${source?.id}: missing status`);
+        }
+        const contributing = sources.filter((source) => Number(source?.rowCount) > 0 || source?.status === "live");
+        if (contributing.length > 0) {
+          const expected = contributing.map((source) => String(source?.label ?? "")).join(" + ");
+          if (label !== expected) problems.push(`sourceLabel ${JSON.stringify(label)} != contributing ${JSON.stringify(expected)}`);
+          for (const source of sources) {
+            if (contributing.includes(source)) continue;
+            const sourceLabel = String(source?.label ?? "");
+            if (sourceLabel && label.includes(sourceLabel)) {
+              problems.push(`${source?.id} (${source?.status}, ${Number(source?.rowCount) || 0} rows) still in sourceLabel`);
+            }
+          }
+        }
+        const ow = sources.find((source) => source.id === "openwaters");
+        if (ow && ow.status === "live" && !(Number(ow.rowCount) > 0)) {
+          problems.push("openwaters reports live with 0 rows");
+        }
+        return {
+          ok: problems.length === 0,
+          detail: `status ${r.status}, ${summary.join(", ")}, sourceLabel ${JSON.stringify(label)}${problems.length ? ` — ${problems.join("; ")}` : ""}`,
+          measured: {
+            sourceLabel: label,
+            sources: sources.map((source) => ({
+              id: source?.id ?? null,
+              status: source?.status ?? null,
+              rowCount: Number(source?.rowCount) || 0,
+            })),
+          },
+        };
+      },
+    },
+    {
       name: "api_ais_track",
       async run() {
         const r = await request(baseUrl, "/api/ais-live/track?mmsi=230000000", { timeoutMs: 30000 });
