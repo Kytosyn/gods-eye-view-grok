@@ -65,6 +65,7 @@ import {
 } from './src/data/proxyHttp.js';
 import { createGeocodeProxy } from './src/data/geocodeProxy.js';
 import { createCelestrakProxy } from './src/data/celestrakProxy.js';
+import { OUTBOUND_REFERER, OUTBOUND_USER_AGENT, userAgent } from './src/data/outboundIdentity.js';
 import { createWikiProxy } from './src/data/wikiProxy.js';
 
 // Preserved re-exports: these helpers were exported from this module before
@@ -78,7 +79,6 @@ export {
 import {
   DIGITRAFFIC_LOCATIONS_URL,
   DIGITRAFFIC_VESSELS_URL,
-  DIGITRAFFIC_USER_AGENT,
   DIGITRAFFIC_SOURCE_LABEL,
   DIGITRAFFIC_ATTRIBUTION,
   DIGITRAFFIC_COVERAGE,
@@ -733,7 +733,6 @@ const RADIO_RESPONSE_MAX_BYTES = 4 * 1024 * 1024;
 const RADIO_DIRECTORY_LIMIT = 750;
 const RADIO_CATALOG_MIN_SUCCESSFUL_QUERIES = 5;
 const RADIO_CATALOG_HEALTHY_MIN_STATIONS = Math.ceil(RADIO_DIRECTORY_LIMIT / 2);
-const RADIO_USER_AGENT = 'GodsEyeView/1.0 (Radio Browser directory client)';
 const RADIO_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RADIO_FALLBACK_MIRRORS = Object.freeze([
   'https://de1.api.radio-browser.info',
@@ -1000,7 +999,7 @@ export function createRadioProxyMiddleware({ fetchImpl = null, lookupImpl = look
     try {
       const addresses = await resolveRadioProxyAddresses(destination.hostname, lookupImpl);
       const options = {
-        headers: { Accept: 'application/json', 'User-Agent': RADIO_USER_AGENT },
+        headers: { Accept: 'application/json', 'User-Agent': userAgent('radio-browser-directory') },
         signal: controller.signal,
         redirect: 'manual',
       };
@@ -2442,7 +2441,7 @@ export async function fetchOverpassPayload(body, maxResponseBytes = OVERPASS_MAX
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'gods-eye-view-overpass-proxy/1.0',
+          'User-Agent': userAgent('overpass-proxy'),
         },
         body,
         signal: controller.signal,
@@ -2475,7 +2474,7 @@ export async function fetchOverpassPayload(body, maxResponseBytes = OVERPASS_MAX
       // Anything but 2xx is this mirror declining, not an answer. Only 5xx used
       // to rotate, so a 4xx ended the fan-out and was returned — and cached —
       // as data: overpass-api.de and its lz4 alias answer 406 to this proxy's
-      // User-Agent while kumi.systems and private.coffee answer 200 to the very
+      // outbound identity while kumi.systems and private.coffee answer 200 to the very
       // same request, so every Overpass-backed layer failed on an Apache error
       // page with two healthy mirrors untried. The first refusal is kept so a
       // genuinely bad query still reports what upstream said, but only after
@@ -2708,7 +2707,7 @@ function overpassProxy() {
           try {
             const upstreamRes = await fetch(upstream, {
               signal: controller.signal,
-              headers: { 'User-Agent': 'gods-eye-view/dev (local)' },
+              headers: { 'User-Agent': userAgent('osrm-route-proxy') },
             });
             if (!upstreamRes.ok) return fail('no route found');
             const ctype = upstreamRes.headers.get('content-type') || '';
@@ -2770,7 +2769,7 @@ async function fetchAdsbLolPointFallback(req) {
         {
           headers: {
             Accept: 'application/json',
-            'User-Agent': 'gods-eye-view-adsblol-regional-fallback/1.0',
+            'User-Agent': userAgent('adsblol-regional-fallback'),
           },
           signal: controller.signal,
         },
@@ -3250,7 +3249,7 @@ function gbfsProxy() {
               method: 'GET',
               headers: {
                 Accept: 'application/json',
-                'User-Agent': 'gods-eye-view-gbfs-proxy/1.0',
+                'User-Agent': userAgent('gbfs-proxy'),
               },
               signal: controller.signal,
             });
@@ -4326,7 +4325,7 @@ export async function fetchCctvImageFromUpstream(url, {
   }, timeoutMs);
   try {
     const upstream = await fetchImpl(url, {
-      headers: { 'User-Agent': 'gods-eye-view-cctv-proxy/1.0' },
+      headers: { 'User-Agent': userAgent('cctv-proxy') },
       signal: controller.signal,
     });
     const contentType = upstream.headers.get('content-type') || '';
@@ -4416,7 +4415,7 @@ function cctvProxy() {
       sv.searchParams.set('key', streetViewKey);
 
       const svResp = await fetch(sv.toString(), {
-        headers: { 'User-Agent': 'gods-eye-view-cctv-proxy/1.0' },
+        headers: { 'User-Agent': userAgent('cctv-proxy') },
         signal: AbortSignal.timeout(CCTV_FRAME_FETCH_TIMEOUT_MS),
       });
       const svType = svResp.headers.get('content-type') || '';
@@ -4503,7 +4502,7 @@ function cctvProxy() {
             }
 
             try {
-              const upstreamHeaders = { 'User-Agent': 'gods-eye-view-cctv-proxy/1.0' };
+              const upstreamHeaders = { 'User-Agent': userAgent('cctv-proxy') };
               const requestRange = req.headers?.range;
               if (requestRange) upstreamHeaders.Range = requestRange;
               const upstream = await fetch(mediaUrl, {
@@ -4668,7 +4667,7 @@ function adsbLolProxy() {
             return;
           }
           const upstream = await fetch('https://api.adsb.lol/v2/mil', {
-            headers: { 'User-Agent': 'gods-eye-view-adsblol-proxy/1.0' },
+            headers: { 'User-Agent': userAgent('adsblol-proxy') },
           });
           const body = await upstream.text();
           if (upstream.ok) {
@@ -4696,7 +4695,7 @@ function adsbLolProxy() {
 // Keyless public AIS fallback (Fintraffic Digitraffic — Baltic Sea)
 // ---------------------------------------------------------------------------
 const DIGITRAFFIC_REQUEST_HEADERS = Object.freeze({
-  'User-Agent': DIGITRAFFIC_USER_AGENT,
+  'User-Agent': OUTBOUND_USER_AGENT,
   // Digitraffic answers 406 unless the request declares gzip encoding.
   'Accept-Encoding': 'gzip',
   Accept: 'application/json',
@@ -7149,8 +7148,8 @@ function fetchRegionalPlace(point) {
     });
     const payload = await fetchRegionalJson(`https://nominatim.openstreetmap.org/reverse?${params}`, {
       headers: {
-        'User-Agent': 'GodsEyeView/0.1 (+https://github.com/bilawalsidhu/gods-eye-view)',
-        Referer: 'https://github.com/bilawalsidhu/gods-eye-view',
+        'User-Agent': OUTBOUND_USER_AGENT,
+        Referer: OUTBOUND_REFERER,
       },
     });
     return normalizeRegionalPlace(payload);
@@ -7170,7 +7169,7 @@ async function fetchRegionalNews(place) {
   });
   try {
     const xml = await fetchRegionalText(`https://news.google.com/rss/search?${rssParams}`, {
-      headers: { 'User-Agent': 'GodsEyeView/0.1' },
+      headers: { 'User-Agent': userAgent('google-news-rss') },
       timeoutMs: 12_000,
     });
     const articles = normalizeRssArticles(xml, 5);
@@ -7186,7 +7185,7 @@ async function fetchRegionalNews(place) {
   });
   try {
     const payload = await fetchRegionalJson(`https://api.gdeltproject.org/api/v2/doc/doc?${params}`, {
-      headers: { 'User-Agent': 'GodsEyeView/0.1' },
+      headers: { 'User-Agent': userAgent('gdelt') },
       timeoutMs: 12_000,
     });
     const articles = normalizeRegionalArticles(payload, 5);
