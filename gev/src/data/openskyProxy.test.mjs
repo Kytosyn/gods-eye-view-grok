@@ -39,12 +39,21 @@ function withFetch(stub, run) {
   });
 }
 
-/** A fetch stub that never answers until its AbortSignal fires (stalled upstream). */
+/**
+ * A fetch stub that never answers until its AbortSignal fires (stalled
+ * upstream). AbortSignal.timeout() timers are unref'd, so a plain listener can
+ * be starved when nothing else keeps the event loop alive (CI Node 22) — hold a
+ * ref'd timer until the signal aborts, then reject with its reason.
+ */
 function stallUntilAbort(url, init = {}) {
   return new Promise((resolve, reject) => {
     const signal = init.signal;
     if (!signal) return; // deliberately never settles — the handler must bound it
-    const rejectWith = () => reject(signal.reason ?? new Error('aborted'));
+    const keepAlive = setInterval(() => {}, 25);
+    const rejectWith = () => {
+      clearInterval(keepAlive);
+      reject(signal.reason ?? new Error('aborted'));
+    };
     if (signal.aborted) return rejectWith();
     signal.addEventListener('abort', rejectWith, { once: true });
   });
