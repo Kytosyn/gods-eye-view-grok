@@ -217,15 +217,28 @@ Still open after Stage 2:
   `/workspace`.
 - CI (GitHub Actions): install → typecheck → test → build on `main` and PRs.
 
-### Stage 3 — Deploy, prepared in this stage (1 Jan 2027)
+### Stage 3 — Deploy, shipped and live (1 Jan 2027)
 
-**Status: code-ready, not live.** No Vercel project exists for
-`Kytosyn/gods-eye-view-grok` in team `kytosyns-projects`
-(`https://gods-eye-view-grok.vercel.app` → 404; no Vercel commit status on the
-pushed branch) and this host has no Vercel credentials (`VERCEL_TOKEN` unset, no
-`~/.local/share/com.vercel.cli/auth.json`, `vercel` not on `PATH`). Everything
-a Vercel import needs is committed and verified against the real Nitro build
-output; creating the project is Eddy's one dashboard action.
+**Status: LIVE at <https://gods-eye-view-grok.vercel.app>.** Vercel project
+`gods-eye-view-grok` (team `kytosyns-projects`, no paid add-ons) auto-deploys
+`main` to production. The first READY production build was deployment
+`dpl_6VoX6ExpSdyKB79zxpLFouqWvraU` on main `7990779` (PR #6 bumped
+`@tanstack/react-start` 1.168.50 → 1.168.61 for CVE-2026-102989; Vercel refused
+earlier builds for that CVE). Production currently serves main `98050ae`
+(Vercel deployment `EALp4HJNBMjpchKiWfqzegiW3TQW`, status success).
+
+Production verification against <https://gods-eye-view-grok.vercel.app> on main
+`98050ae` (1 Jan 2027, 23:28–23:36 SGT):
+
+| Check | Result |
+|---|---|
+| `npm run test:api -- --url https://gods-eye-view-grok.vercel.app` | **16/16 pass** — app document 200, `/cesium/1.145.0/Cesium.js` 200 `cache-control "public, max-age=31536000, immutable"` + Workers, OpenSky 200 (81 states, adsb.lol `250nm regional around 52.5,13.5`), adsb.lol mil 60 aircraft, CelesTrak stations 11 TLEs, launches 27, Overpass 200 JSON 1 element, keyless geocode `Tokyo, Japan` (nominatim), `/api/wiki?q=Rotterdam` 200 (wikidata, 5 rows), `/api/ais-live` 200 (50 rows, `Open Waters AIS + Digitraffic Open AIS (Baltic Sea)`, feed live; openwaters=live/36, digitraffic=live/718, pelyr=disabled/0), AIS track 200, `/api/firms` 200 (keyed on prod, 64189 fires), `/api/tomtom` 200 `hasKey:false`, terrain heights 200, `POST /api/realtime/debug-log` 204 |
+| `BROWSER_ALLOW_EXTERNAL_HOST=1 npm run test:browser -- --url https://gods-eye-view-grok.vercel.app` | **14/14 pass** — desktop + mobile globe render, satellite basemap, keyless search, aircraft / satellites / vessels (API + coverage + UI) layers, no horizontal overflow, 0 page errors, 0 app console errors, no failed API requests |
+| `curl` spot checks | `/` 200 `<title>God's Eye View</title>`, `/api/geocode?q=Tokyo` 200 `application/json`, `/api/ais-live` 200, `/api/firms` 200, `/api/opensky` 200, `/api/opensky?lat=52.52&lon=13.405` 200, `/api/celestrak/stations` 200, `/api/wiki?q=Tokyo` 200, `/cesium/1.145.0/Cesium.js` 200 immutable |
+
+`scripts/globe-smoke.mjs` refuses non-loopback hosts unless
+`BROWSER_ALLOW_EXTERNAL_HOST=1` is set (the guard in `scripts/browser-guard.mjs`);
+that opt-out is required for a production browser smoke.
 
 Shipped on branch `bot/t_431f55a7`:
 
@@ -330,11 +343,15 @@ Verified (1 Jan 2027, this checkout; built function served by `srvx` with
 | `npm run test:browser` vs built function (`:8090`, `VERCEL=1`) | **13/13 pass** — desktop + mobile globe render, satellite basemap, keyless search Tokyo, aircraft/satellites/vessels layers, all six CelesTrak groups 200, no overflow, 0 page errors, 0 app console errors, no failed API requests |
 | POST `/api/overpass` on built function | 200 JSON via kumi mirror (headers + body preserved after the adapter fix) |
 
-Deploy unblock (Eddy): Vercel → team `kytosyns-projects` → Add New → Project →
-import `Kytosyn/gods-eye-view-grok` (no paid add-ons, no env vars required,
-`vercel.json` supplies install/build). Then re-run
-`npm run test:api -- --url https://gods-eye-view-grok.vercel.app` and
-`npm run test:browser -- --url https://gods-eye-view-grok.vercel.app`.
+Deploy access (resolved): this host still has no Vercel credentials
+(`VERCEL_TOKEN` unset, no `~/.local/share/com.vercel.cli/auth.json`, `vercel`
+not on `PATH`). The Kytosyn Technologies bot created the Vercel project
+`gods-eye-view-grok` in team `kytosyns-projects` and connected
+`Kytosyn/gods-eye-view-grok` `main` to production; `vercel.json` supplies
+`npm ci` + `npm run build` with no env vars and no paid add-ons. Later deploy
+work in this repo is therefore merge-to-main auto-deploy; verification is run
+against the production URL (`npm run test:api -- --url …`,
+`BROWSER_ALLOW_EXTERNAL_HOST=1 npm run test:browser -- --url …`).
 
 Residual deploy notes:
 - **CelesTrak / Overpass from cold serverless instances.** CelesTrak per-IP
@@ -343,7 +360,10 @@ Residual deploy notes:
   but the bulk `active` group returned 403 on a cold cache from this host.
   `overpass-api.de`/`lz4` answer 406 to this host and kumi can exceed the
   proxy's 22 s timeout when cold (a warm retry succeeds). Consider CDN
-  `s-maxage` caching or a bundled TLE fallback in Stage 5 Polish.
+  `s-maxage` caching or a bundled TLE fallback in Stage 5 Polish. (Production
+  on main `98050ae`: CelesTrak `stations` 200 and Overpass 200 via kumi;
+  OpenSky answers 200 through the adsb.lol regional primary on Vercel — see
+  `gev/src/data/openskyRegion.js`.)
 - `gev/vite.config.js` loads CCTV sources from
   `gev/config/cctv_sources.austin.json` by path; the file is not traced into
   the function bundle, so the deployed function falls back to `[]` (graceful)
@@ -648,10 +668,11 @@ matches only this ROADMAP history note.
 5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
    `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
    console error.
-6. **No Vercel project yet** — Stage 3 made the repo deploy-ready (`vercel.json`,
-   serverless cache root, adapter fixes, `test:api`); creating the project in
-   team `kytosyns-projects` is one dashboard import for Eddy (no Vercel
-   credentials on this host).
+6. ~~**No Vercel project yet.**~~ **Resolved in Stage 3** — project
+   `gods-eye-view-grok` in team `kytosyns-projects` auto-deploys `main` to
+   <https://gods-eye-view-grok.vercel.app> (no paid add-ons; `vercel.json`
+   supplies `npm ci` + `npm run build`). Verified on main `98050ae`:
+   `test:api` 16/16 and `test:browser` 14/14 against production.
 7. ~~**Runtime-write assumptions.**~~ **Fixed in Stage 3** — disk caches
    redirect to `os.tmpdir()/gev-cache` on Vercel/Lambda (`GEV_CACHE_DIR`
    overrides), the realtime debug log no-ops on serverless, and `startup.sh` is
