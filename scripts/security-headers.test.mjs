@@ -33,10 +33,14 @@ function middlewareHeaders() {
 
 function vercelHeaders() {
   const config = JSON.parse(readFileSync(join(ROOT, "vercel.json"), "utf8"));
+  // `vercel.json` carries two rules since the Cesium version-pin landed: the
+  // catch-all `/(.*)` with the security header set and `/cesium/(.*)` with
+  // `Cache-Control: public, max-age=31536000, immutable`. Only the catch-all
+  // rule belongs to this assertion.
+  const catchAll = (config.headers ?? []).find((entry) => entry.source === "/(.*)");
+  assert.ok(catchAll, "vercel.json declares a catch-all /(.*) header rule");
   const map = {};
-  for (const entry of config.headers ?? []) {
-    for (const pair of entry.headers ?? []) map[String(pair.key).toLowerCase()] = pair.value;
-  }
+  for (const pair of catchAll.headers ?? []) map[String(pair.key).toLowerCase()] = pair.value;
   return map;
 }
 

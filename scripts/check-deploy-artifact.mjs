@@ -7,16 +7,22 @@
  *
  *   1. `.vercel/output/config.json` parses, routes `/assets/*` through the
  *      `filesystem` handle, and sends `/(.*)` to the `/__server` function,
- *   2. the Cesium static bundle is in the output — `static/cesium/Cesium.js`,
- *      a non-empty `static/cesium/Workers/`, and ≥ 20 MiB under
- *      `static/cesium` (currently ~21.6 MiB on disk),
+ *   2. the Cesium static bundle is in the output under its version-pinned
+ *      directory — `static/cesium/<cesium-version>/Cesium.js`, a non-empty
+ *      `static/cesium/<cesium-version>/Workers/`, and ≥ 20 MiB under it — with
+ *      no bare `static/cesium/Cesium.js`, plus a `cache-control` header route
+ *      for `/cesium/<cesium-version>/(.*)` (`public, max-age=31536000,
+ *      immutable`) ahead of the filesystem handle, and the same rule in
+ *      `vercel.json` for `/cesium/(.*)`,
  *   3. `functions/__server.func/index.mjs` is a real SSR entrypoint,
  *   4. the built function itself — booted with `srvx` on an ephemeral port and
  *      `VERCEL=1`, the same output Vercel runs — answers:
  *        - `GET /` → 200 text/html, `<title>God's Eye View</title>` and
- *          `#gev-mount`; the `#community-btn` GitHub link is served from the
- *          client chunk the document references (the GEV shell is client
- *          rendered, so the anchor lives in `/assets/*.js`, not the SSR HTML),
+ *          `#gev-mount`; the document links `/cesium/<cesium-version>/Widgets/widgets.css`
+ *          and the referenced client chunks carry the same versioned base;
+ *          the `#community-btn` GitHub link is served from the client chunk the
+ *          document references (the GEV shell is client rendered, so the anchor
+ *          lives in `/assets/*.js`, not the SSR HTML),
  *        - `GET /api/geocode` (no `q`) → 400 JSON,
  *        - `POST /api/geocode` → 405 JSON,
  *        - `GET /api/firms` keyless → 200 JSON with `keyRequired: true`,
@@ -44,6 +50,8 @@ import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { readCesiumVersion } from "./cesium-version.mjs";
+import { cesiumBasePath, cesiumBaseUrl } from "../gev/src/cesiumBase.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT = join(REPO_ROOT, "artifacts/deploy-artifact");
@@ -448,9 +456,28 @@ async function main() {
     };
   });
 
-  // --- 3. Cesium static bundle -------------------------------------------
-  const cesiumDir = join(outputRoot, "static/cesium");
+  // --- 3. Cesium static bundle (version-pinned) ---------------------------
+  let cesiumVersion = "";
+  let cesiumVersionError = null;
+  try {
+    cesiumVersion = readCesiumVersion(REPO_ROOT);
+  } catch (err) {
+    cesiumVersionError = String(err?.message || err);
+  }
+  const cesiumRootDir = join(outputRoot, "static/cesium");
+  const cesiumDir = cesiumVersion ? join(cesiumRootDir, cesiumVersion) : null;
+  const cesiumBase = cesiumVersion ? cesiumBaseUrl(cesiumVersion) : null;
+
+  await runCheck("cesium_version_resolved", () => ({
+    ok: Boolean(cesiumVersion),
+    detail: cesiumVersion
+      ? `node_modules/cesium/package.json version ${cesiumVersion} → ${cesiumBasePath(cesiumVersion)}/`
+      : `cannot read node_modules/cesium/package.json: ${cesiumVersionError}`,
+    measured: { version: cesiumVersion || null },
+  }));
+
   await runCheck("cesium_main_bundle", () => {
+    if (!cesiumDir) return { ok: false, detail: "Cesium version unresolved — see cesium_version_resolved" };
     const file = join(cesiumDir, "Cesium.js");
     const size = fileSize(file);
     const ok = size !== null && size >= CESIUM_JS_MIN_BYTES;
@@ -459,32 +486,106 @@ async function main() {
       detail:
         size === null
           ? `missing ${displayPath(file)}`
-          : `static/cesium/Cesium.js ${size} B (min ${CESIUM_JS_MIN_BYTES})`,
+          : `static/cesium/${cesiumVersion}/Cesium.js ${size} B (min ${CESIUM_JS_MIN_BYTES})`,
       measured: { bytes: size ?? 0 },
     };
   });
 
+  await runCheck("cesium_unversioned_path_absent", () => {
+    const bare = join(cesiumRootDir, "Cesium.js");
+    const barePresent = Boolean(statOrNull(bare));
+    let entries = null;
+    try {
+      entries = readdirSync(cesiumRootDir, { withFileTypes: true }).map((entry) => entry.name);
+    } catch {
+      entries = null;
+    }
+    const stale = (entries ?? []).filter((name) => name !== cesiumVersion);
+    const ok = Boolean(cesiumVersion) && !barePresent && stale.length === 0;
+    let detail;
+    if (!entries) detail = "missing static/cesium";
+    else if (barePresent) detail = `bare ${displayPath(bare)} still present — Cesium must be served only from ${cesiumBase}`;
+    else if (stale.length) detail = `stale entries beside static/cesium/${cesiumVersion}: ${stale.slice(0, 6).join(", ")}`;
+    else detail = `static/cesium contains only the pinned ${cesiumVersion} directory (no static/cesium/Cesium.js)`;
+    return { ok, detail, measured: { barePresent, stale } };
+  });
+
   await runCheck("cesium_workers_nonempty", () => {
+    if (!cesiumDir) return { ok: false, detail: "Cesium version unresolved — see cesium_version_resolved" };
     const stats = dirStats(join(cesiumDir, "Workers"));
     const ok = Boolean(stats) && stats.files > 0;
     return {
       ok,
       detail: stats
-        ? `static/cesium/Workers ${stats.files} files, ${stats.bytes} B`
-        : "missing static/cesium/Workers",
+        ? `static/cesium/${cesiumVersion}/Workers ${stats.files} files, ${stats.bytes} B`
+        : `missing static/cesium/${cesiumVersion}/Workers`,
       measured: { files: stats?.files ?? 0 },
     };
   });
 
   await runCheck("cesium_static_size", () => {
+    if (!cesiumDir) return { ok: false, detail: "Cesium version unresolved — see cesium_version_resolved" };
     const stats = dirStats(cesiumDir);
     const ok = Boolean(stats) && stats.bytes >= CESIUM_MIN_BYTES;
     return {
       ok,
       detail: stats
-        ? `static/cesium ${(stats.bytes / 1048576).toFixed(1)} MiB in ${stats.files} files (min 20.0 MiB)`
-        : "missing static/cesium",
+        ? `static/cesium/${cesiumVersion} ${(stats.bytes / 1048576).toFixed(1)} MiB in ${stats.files} files (min 20.0 MiB)`
+        : `missing static/cesium/${cesiumVersion}`,
       measured: { bytes: stats?.bytes ?? 0, files: stats?.files ?? 0 },
+    };
+  });
+
+  // The deployment serves this tree immutable: the header route must exist in
+  // the built config.json (what Vercel actually applies to the filesystem
+  // handle) and in vercel.json for the platform config.
+  await runCheck("cesium_immutable_header_route", () => {
+    if (!cesiumVersion) return { ok: false, detail: "Cesium version unresolved — see cesium_version_resolved" };
+    const expectedSrc = `${cesiumBasePath(cesiumVersion)}/(.*)`;
+    const headerRoutes = routes
+      .map((route, index) => ({ route, index }))
+      .filter(({ route }) => route && route.headers && typeof route.headers["cache-control"] === "string");
+    const cesiumRoute = headerRoutes.find(({ route }) => {
+      const src = String(route.src ?? "");
+      return src === expectedSrc || src.startsWith(`${cesiumBasePath(cesiumVersion)}/`);
+    });
+    const fsIndex = routes.findIndex((route) => route && route.handle === "filesystem");
+    const header = cesiumRoute?.route?.headers?.["cache-control"] ?? null;
+    const immutable = Boolean(header) && /max-age=31536000/.test(header) && /immutable/.test(header);
+    const ok = Boolean(cesiumRoute) && immutable && fsIndex >= 0 && cesiumRoute.index < fsIndex;
+
+    let vercelHeadersOk = false;
+    let vercelDetail = "vercel.json missing";
+    try {
+      const vercel = JSON.parse(readFileSync(join(REPO_ROOT, "vercel.json"), "utf8"));
+      const rule = (vercel.headers ?? []).find((entry) => entry?.source === "/cesium/(.*)");
+      const value = rule?.headers?.find((h) => String(h?.key ?? "").toLowerCase() === "cache-control")?.value;
+      vercelHeadersOk = Boolean(value) && /max-age=31536000/.test(value) && /immutable/.test(value);
+      vercelDetail = `vercel.json /cesium/(.*) cache-control ${JSON.stringify(value ?? null)}`;
+    } catch (err) {
+      vercelDetail = `vercel.json unreadable: ${err.message}`;
+    }
+
+    let detail;
+    if (!cesiumRoute) {
+      detail = `no cache-control route for ${cesiumBasePath(cesiumVersion)}/(.*) in config.json routes (have: ${headerRoutes
+        .map(({ route }) => route.src)
+        .join(", ") || "none"})`;
+    } else if (!immutable) {
+      detail = `route ${cesiumRoute.route.src} cache-control ${JSON.stringify(header)} is not max-age=31536000, immutable`;
+    } else if (fsIndex < 0 || cesiumRoute.index >= fsIndex) {
+      detail = `route ${cesiumRoute.route.src} at index ${cesiumRoute.index} does not precede the filesystem handle (${fsIndex})`;
+    } else {
+      detail = `config.json routes[${cesiumRoute.index}] ${cesiumRoute.route.src} → ${header}; ${vercelDetail}`;
+    }
+    return {
+      ok: ok && vercelHeadersOk,
+      detail,
+      measured: {
+        routeIndex: cesiumRoute?.index ?? -1,
+        cacheControl: header,
+        vercelHeadersOk,
+      },
     };
   });
 
@@ -563,6 +664,44 @@ async function main() {
         detail = `no referenced chunk carries #community-btn + ${COMMUNITY_URL} (checked ${refs.join(", ")})`;
       }
       return { ok, detail, measured: { chunks: refs.length, foundIn } };
+    });
+
+    await runCheck("cesium_versioned_document_base", async () => {
+      if (!baseUrl) return notBooted;
+      if (!cesiumBase) return { ok: false, detail: "Cesium version unresolved — see cesium_version_resolved" };
+      const doc = await request(baseUrl, "/");
+      const expectedHref = `${cesiumBase}Widgets/widgets.css`;
+      const hasHref = doc.text.includes(`href="${expectedHref}"`);
+      const legacyHref = /href="\/cesium\/Widgets\/widgets\.css"/.test(doc.text);
+      const refs = [
+        ...new Set([...doc.text.matchAll(/(?:href|src)="(\/assets\/[^"]+\.js)"/g)].map((match) => match[1])),
+      ];
+      const carriers = [];
+      const bad = [];
+      for (const ref of refs) {
+        const asset = await request(baseUrl, ref);
+        if (asset.status !== 200) {
+          bad.push(`${ref} ${asset.status}`);
+          continue;
+        }
+        if (asset.text.includes(cesiumBase)) carriers.push(ref);
+      }
+      const ok = hasHref && !legacyHref && carriers.length > 0 && bad.length === 0;
+      let detail;
+      if (ok) {
+        detail = `document links ${expectedHref} and ${carriers.join(", ")} embeds ${cesiumBase} (${refs.length} chunks 200)`;
+      } else if (!hasHref) {
+        detail = `document does not link ${expectedHref}${
+          legacyHref ? " (still links the unversioned /cesium/Widgets/widgets.css)" : ""
+        }`;
+      } else if (legacyHref) {
+        detail = "document still links the unversioned /cesium/Widgets/widgets.css";
+      } else if (bad.length) {
+        detail = `referenced client chunks failed: ${bad.join(", ")}`;
+      } else {
+        detail = `no referenced chunk embeds the Cesium base ${cesiumBase} (checked ${refs.join(", ") || "none"})`;
+      }
+      return { ok, detail, measured: { expectedHref, hasHref, legacyHref, carriers } };
     });
 
     await runCheck("api_geocode_missing_q_400", async () => {

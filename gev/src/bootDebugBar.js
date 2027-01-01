@@ -7,6 +7,8 @@
  * is a singleton mounted once from the React shell and main.js.
  */
 
+import { CESIUM_BASE_URL } from './cesiumBase.js';
+
 export const BOOT_STALL_MS = 8000;
 export const BOOT_EVENT_LIMIT = 24;
 export const TILESET_TIMEOUT_MS = 15000;
@@ -14,7 +16,7 @@ export const TILESET_TIMEOUT_MS = 15000;
 export const PHASE_STALL_HINTS = Object.freeze({
   engine: 'The Cesium engine bundle is still downloading. A slow network or a blocked module would stall here.',
   webgl: 'WebGL context creation stalled. Hardware acceleration may be disabled in this browser.',
-  assets: 'Cesium workers at /cesium/Workers did not answer. The globe cannot start without them.',
+  assets: `Cesium workers at ${CESIUM_BASE_URL}Workers did not answer. The globe cannot start without them.`,
   viewer: 'Cesium is still constructing the viewer. Usually a slow GPU shader compile, a blocked worker, or a WebGL context that never returns.',
   tiles: 'Photorealistic 3D tiles have not returned. Without keys the globe should fall back — a hanging tiles request prevents that.',
   stack: 'The map source is still switching. A blocked imagery or terrain endpoint would stall here.',
@@ -339,9 +341,9 @@ export function probeWebGL() {
 
 let cesiumAssetsProbe = null;
 
-export async function probeCesiumAssets(baseUrl = '/cesium/') {
+export async function probeCesiumAssets(baseUrl = CESIUM_BASE_URL) {
   if (cesiumAssetsProbe?.ok) return cesiumAssetsProbe;
-  const base = String(baseUrl || '/cesium/').replace(/\/?$/, '/');
+  const base = String(baseUrl || CESIUM_BASE_URL).replace(/\/?$/, '/');
   const url = `${base}Workers/createGeometry.js`;
   try {
     const response = await fetch(url, { method: 'GET', cache: 'force-cache' });
