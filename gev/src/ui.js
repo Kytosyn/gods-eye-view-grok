@@ -198,6 +198,14 @@ import {
 
 /** Duration (ms) for shader intensity crossfade between style presets. */
 const TRANSITION_DURATION_MS = 500;
+/**
+ * Toasts are 2 s by default. An information-hit answer (a what/who search that
+ * matched an encyclopedic entity with no coordinate, e.g. "OpenAI") carries a
+ * clickable source link, so it stays up longer than a status blip.
+ */
+const INFO_HIT_TOAST_MS = 6000;
+/** Longest search-answer text a toast shows before it is ellipsised. */
+const INFO_HIT_TOAST_MAX_CHARS = 140;
 /** Map of style name to its GLSL shader module for post-process stages. */
 const STYLES = { retro: retroShader, surveillance: nightVisionShader, thermal: thermalShader, anime: animeShader, noir: noirShader, snow: snowShader };
 /** Versioned localStorage namespace prefix to invalidate stale panel layouts. */
@@ -2367,6 +2375,13 @@ export class StyleManager {
     this._cctvSyncLabel = document.getElementById('cctv-sync-label');
     this._cctvSyncProgress = document.getElementById('cctv-sync-progress');
     this._toast = document.getElementById('toast');
+    // A toast that carries a source url (an information-hit answer) is an
+    // in-app link: clicking it opens the source in a new tab. Plain toasts
+    // stay pointer-events:none and never set `_toastUrl`.
+    this._toastUrl = null;
+    this._toast?.addEventListener('click', () => {
+      if (this._toastUrl) this._openInfoSource(this._toastUrl);
+    });
     this._locationSearch = document.getElementById('location-search');
     this._searchToggle = document.getElementById('search-toggle');
     this._locationPills = document.getElementById('location-pills');
@@ -9317,6 +9332,24 @@ export class StyleManager {
           if (this._disposed || generation !== this._navigationGeneration) return;
           if (destination?.cancelled) {
             // Authority changed while the lookup was resolving; remain inert.
+          } else if (destination.infoOnly) {
+            // A what/who query resolved to an encyclopedic entity with no
+            // coordinate ("OpenAI" → Q21708200): the proxy already has the
+            // answer, so show it instead of flying (no camera move) or saying
+            // "Location not found". The label — "<title> — <description>" —
+            // lands in the LOCATION readout and the toast, which stays
+            // clickable as the in-app link to the source url. A popup-blocked
+            // window.open after an await would silently do nothing, hence the
+            // link rather than an auto-opened tab.
+            this._searchedLocationLabel = destination.label || query;
+            this._setActiveLocation(null);
+            this._currentPoi = null;
+            this._collapsePOIRow();
+            this._updateLocationMiniStatus();
+            this._showToast(destination.label || query, {
+              url: destination.url || null,
+              durationMs: INFO_HIT_TOAST_MS,
+            });
           } else if (destination) {
             // The ACTIVE STYLE indicator reports the STYLE and nothing else.
             // Writing the searched city here made the top-right corner read
@@ -9778,17 +9811,64 @@ export class StyleManager {
   }
 
   /**
-   * Displays a temporary toast notification for 2 seconds.
-   * @param {string} message - Text to show in the toast.
-   * @returns {void}
+   * Show the transient toast (2 s by default). A plain message behaves exactly
+   * as before; with `options.url` (an http(s) link) the toast also becomes an
+   * in-app link — it stays clickable for the whole duration and opens the
+   * source in a new tab (see the `_toast` click listener). The message text is
+   * clipped so a long search answer cannot run off the viewport.
+   * @param {string} message
+   * @param {{url?: string|null, durationMs?: number}} [options]
    */
-  _showToast(message) {
-    this._toast.textContent = message;
+  _showToast(message, { url = null, durationMs = 2000 } = {}) {
+    if (!this._toast) return;
+    const text = String(message ?? '').replace(/\s+/g, ' ').trim();
+    const clipped = text.length > INFO_HIT_TOAST_MAX_CHARS
+      ? `${text.slice(0, INFO_HIT_TOAST_MAX_CHARS - 1)}…`
+      : text;
+    const link = this._safeInfoUrl(url);
+    this._toastUrl = link;
+    this._toast.textContent = link ? `${clipped} ↗` : clipped;
+    this._toast.classList.toggle('link', Boolean(link));
     this._toast.classList.add('visible');
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       this._toast.classList.remove('visible');
-    }, 2000);
+      this._toast.classList.remove('link');
+      this._toastUrl = null;
+    }, durationMs);
+  }
+
+  /**
+   * Normalise a source url to an http(s) link, or null. Only links that came
+   * from the /api/wiki proxy's public rows are ever offered, but this keeps
+   * window.open / the toast link from ever receiving anything else.
+   * @param {unknown} url
+   * @returns {string|null}
+   */
+  _safeInfoUrl(url) {
+    if (typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+  }
+
+  /**
+   * Open an information source in a new tab when one is offered. Guarded:
+   * a blocked popup (window.open returning null) or a missing `window` is a
+   * no-op, never an error.
+   * @param {unknown} url
+   * @returns {boolean} whether window.open was called
+   */
+  _openInfoSource(url) {
+    const target = this._safeInfoUrl(url);
+    if (!target) return false;
+    const win = typeof window !== 'undefined' ? window : null;
+    if (!win || typeof win.open !== 'function') return false;
+    try {
+      win.open(target, '_blank', 'noopener');
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ── HUD Toggle ───────────────────────────────
