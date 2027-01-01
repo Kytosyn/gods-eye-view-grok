@@ -1,0 +1,69 @@
+{
+  "source": "https://celestrak.org/NORAD/elements/gp.php?GROUP=<group>&FORMAT=tle",
+  "generated_by": "scripts/refresh-tle-fallback.mjs (npm run refresh:tle)",
+  "fetched_at": "2026-12-31T23:49:13.190Z",
+  "groups": {
+    "stations": {
+      "file": "stations.tle",
+      "count": 11,
+      "bytes": 1815,
+      "min_epoch": "2026-12-31T00:29:59.000Z",
+      "max_epoch": "2026-12-31T14:44:47.000Z",
+      "sha256": "504c4619075e32cf9039ad03debfa8fba2794ccc0fc3c52f2fce9ddb4e9062f8"
+    },
+    "visual": {
+      "file": "visual.tle",
+      "count": 154,
+      "bytes": 25410,
+      "min_epoch": "2026-12-31T00:22:44.000Z",
+      "max_epoch": "2026-12-31T18:56:43.000Z",
+      "sha256": "ccd04b05113aa0664a55041173b1452aade61af76f37c777d9915865fe005559"
+    },
+    "gps-ops": {
+      "file": "gps-ops.tle",
+      "count": 32,
+      "bytes": 5280,
+      "min_epoch": "2026-12-30T18:11:49.000Z",
+      "max_epoch": "2026-12-31T16:34:32.000Z",
+      "sha256": "651f732e514d01bba18edc385b406b956a61582d24b43e765f7e48960aeb8e90"
+    },
+    "glo-ops": {
+      "file": "glo-ops.tle",
+      "count": 27,
+      "bytes": 4455,
+      "min_epoch": "2026-12-24T08:42:45.000Z",
+      "max_epoch": "2026-12-31T16:44:57.000Z",
+      "sha256": "f45f2fe7cf42f6a31bd8502f4a5ee17825e830a595fee70e7f572d1702f5dd96"
+    },
+    "galileo": {
+      "file": "galileo.tle",
+      "count": 32,
+      "bytes": 5280,
+      "min_epoch": "2026-12-28T13:01:47.000Z",
+      "max_epoch": "2026-12-31T15:28:16.000Z",
+      "sha256": "9506b781e0045a7e544e9ad8320563e910542d9dcca86454eccacaf0848bbe02"
+    },
+    "geo": {
+      "file": "geo.tle",
+      "count": 548,
+      "bytes": 90420,
+      "min_epoch": "2026-12-03T06:52:02.000Z",
+      "max_epoch": "2026-12-31T19:45:21.000Z",
+      "sha256": "24e1d46ddf9a15aa295c7302d5a5c0a38c1e8015827ef84913b54489dada2b2e"
+    }
+  },
+  "total_count": 804,
+  "total_bytes": 132660,
+  "bundled_groups": [
+    "stations",
+    "visual",
+    "gps-ops",
+    "glo-ops",
+    "galileo",
+    "geo"
+  ],
+  "not_bundled": [
+    "starlink",
+    "active"
+  ]
+}

@@ -35,7 +35,7 @@ Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 | Photoreal / Bing stack | Google 3D Tiles, Cesium ion | yes (`GOOGLE_MAPS_API_KEY`, `CESIUM_ION_TOKEN`) |
 | Aircraft (civil) | OpenSky Network (anon fallback) + adsb.lol regional fallback (ODbL) | no (OAuth optional) |
 | Military aircraft | adsb.lol | no |
-| Satellites / TLEs | CelesTrak | no |
+| Satellites / TLEs | CelesTrak (+ bundled fallback snapshot, `npm run refresh:tle`) | no |
 | Earthquakes | USGS all-day feed | no |
 | Roads / traffic flow | Overpass (OSM, ODbL) + TomTom flow tiles | no / yes (`TOMTOM_API_KEY`) |
 | Rocket launches | Launch Library 2 | no (token optional) |
@@ -239,6 +239,85 @@ Still open after Stage 2:
   single-query approval guard in this unattended session; commits are local.
 - CI workflow has not run on GitHub yet (it runs on the first push).
 - Deploy to Vercel (Stage 3).
+
+CoS review cycle 3 — CelesTrak cold-instance fallback (1 Jan 2027, card
+`t_fe0ce3de`, branch `bot/t_fe0ce3de`, stacked on cycle 2 PR #8
+`bot/t_01991f70`):
+
+Mandate risk: a cold serverless instance (empty `os.tmpdir()/gev-cache`) on a
+throttled egress IP answered `502 celestrak fetch failed and no cache available`
+and the satellite layer went empty. CelesTrak answers 403 for any GP group the
+IP downloaded in the previous 2 h (shared Vercel egress IPs hit this constantly).
+
+What shipped:
+
+- **Bundled TLE snapshot** — `gev/src/data/tleFallback/<group>.tle` +
+  `snapshot.json` for the six core `CATALOG_GROUPS` (`stations`, `visual`,
+  `gps-ops`, `glo-ops`, `galileo`, `geo`): **804 TLEs, 132,660 bytes**
+  (`fetched_at` 2026-12-31T23:49:13.190Z; per group: count, bytes, min/max TLE
+  epoch, sha256). `gev/src/data/tleFallbackBundle.js` is the generated JS copy
+  the proxy imports (the Nitro function bundles JS imports, not loose source
+  files); `gev/src/data/tleFallback.test.mjs` (4 tests) asserts the `.tle`
+  files, `snapshot.json` and the bundle module agree byte-for-byte.
+- **Refresh script** — `npm run refresh:tle` (`scripts/refresh-tle-fallback.mjs`)
+  refetches the six groups live (1 s apart, same User-Agent), normalizes to LF
+  and rewrites the `.tle` files, `snapshot.json` and the bundle module;
+  `npm run refresh:tle -- --from-dir <dir>` rebuilds offline from
+  `tle_<group>.txt` / `<group>.tle` captures. Any upstream failure exits 1
+  without touching existing files.
+- **Not bundled**: `starlink` (dense shell, ~1.76 MB / 10,495 TLEs live) and
+  `active` (~2.64 MB / 15,698 TLEs live) — too heavy for the deployed function.
+  A throttled cold instance for those returns an honest 502 (`x-tle-cache: NONE`,
+  `Cache-Control: no-store`, body `celestrak upstream throttled and no cache or
+  bundled snapshot available for group "<group>"`). `rocketLaunches.js` already
+  catches the failed `active` lookup and keeps the launches layer.
+- **`celestrakProxy()` extracted** to `gev/src/data/celestrakProxy.js`
+  (`createCelestrakProxy({ fetchImpl, now, cacheDir, fallback, log })`,
+  registered from `gevProxyPlugins()`), fallback order: fresh cache (`HIT`) →
+  refresh (`MISS`) → stale cache (`STALE-ERROR`) → bundled snapshot
+  (`BUNDLED-FALLBACK`, plus `x-tle-snapshot: <fetched_at>`) → 502 (`NONE`).
+- **Throttle handling** — an upstream 403 whose whitespace-collapsed body
+  matches "has not updated since your last successful download" (CelesTrak wraps
+  the sentence at ~70 columns) sets a per-group backoff until the last-download
+  timestamp named in the body + 2 h + 1 min, clamped to [1 min, 2 h] (30 min if
+  unparseable). Requests during the backoff skip upstream and serve cache or
+  snapshot; the first request after it retries upstream.
+- **Edge caching** — `/api/celestrak` 200s carry `Cache-Control` via the shared
+  `edgeCacheControl()` helper (`gev/src/data/proxyHttp.js`): live data
+  `public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`
+  (`s-maxage` = TLE TTL, 6 h) so one upstream fetch per group is shared across
+  Vercel edge instances and viewers; degraded (`STALE-ERROR` / `BUNDLED-FALLBACK`)
+  `public, max-age=120, s-maxage=600, stale-while-revalidate=3600` so a PoP
+  retries upstream sooner instead of pinning fallbacks; 400/500/502 `no-store`.
+  Other keyless proxies audited: OpenSky is deliberately `no-store` (credits /
+  auth), Overpass `public, max-age=15`, launches `public, max-age=900`, GBFS
+  per-endpoint — left unchanged.
+- **Tests** — `gev/src/data/celestrakProxy.test.mjs` (9 HTTP-level tests behind
+  a real `node:http` server, stubbed fetch, injected clock, temp disk cache, no
+  live network):
+  1. `normal refresh: 200 MISS with Cache-Control s-maxage, then HIT with no second upstream fetch`
+  2. `disk cache persists across instances: a second proxy on the same cache dir serves HIT with no upstream call`
+  3. `throttled 403 with no cache → 200 BUNDLED-FALLBACK with x-tle-snapshot and the bundled TLEs`
+  4. `throttled 403 backs the group off instead of retrying: requests inside the 2 h window serve the snapshot, after it upstream is tried again`
+  5. `non-throttle upstream failure (HTTP 500) with no cache still serves the bundled snapshot`
+  6. `throttled 403 with a stale cache entry → 200 STALE-ERROR serving the cached TLEs`
+  7. `throttled 403 for an unbundled group (starlink) with no cache → 502, x-tle-cache NONE, honest message`
+  8. `unknown group with a plain 403 and no snapshot → 502 and no upstream retry during the backoff`
+  9. `invalid group names return 400 and never fetch upstream`
+
+Verified (1 Jan 2027, branch `bot/t_fe0ce3de`, built function `:8090` from this
+branch with `VERCEL=1` and a clean `GEV_CACHE_DIR`):
+
+| Check | Result |
+|---|---|
+| live upstream from CT100, before the build | `stations`…`geo` 200; `starlink` 403 "GP data has not updated since your last successful download of GROUP=starlink at 2026-12-31 23:46:47 UTC"; `active` 403 |
+| built function `GET /api/celestrak/stations` (empty cache) | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs / 1848 bytes; second request `x-tle-cache: HIT` |
+| built function `GET /api/celestrak/starlink` (real 403 throttle) | 502, `x-tle-cache: NONE`, `cache-control: no-store`, body `celestrak upstream throttled and no cache or bundled snapshot available for group "starlink"` — dense group not bundled, documented 502 |
+| built function `GET /api/celestrak/active` (real 403 throttle) | 502, `x-tle-cache: NONE`, body `…for group "active"` — not bundled, documented 502 |
+| `npm test` (build present) | **pass — 312 tests, 308 pass, 0 fail, 4 skipped** (193 scripts, 64 gev, 55 ts); before this card on the same branch: 299 tests, 295 pass, 0 fail, 4 skipped (card baseline on `394c73c`: 301 / 299 / 2 skipped); +13 tests (9 `celestrakProxy.test.mjs`, 4 `tleFallback.test.mjs`) |
+| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 14/14) |
+| `npm run test:api -- --url http://127.0.0.1:8090` | **14/14 pass** (built function; `api_celestrak_satellites` 200, 11 TLE lines) |
+| `npm run test:browser -- --url http://127.0.0.1:8090` | **18/18 pass** (this branch stacks PR #8's 18-check globe-smoke — the 13-check suite is superseded by #8): satellites layer renders, 0 console errors, 0 page errors, 0 grok requests (1273 requests) |
 
 ### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.

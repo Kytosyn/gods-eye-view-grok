@@ -21,6 +21,7 @@
     "test:browser": "node scripts/globe-smoke.mjs",
     "test:api": "node scripts/api-smoke.mjs",
     "check:deploy": "node scripts/check-deploy-artifact.mjs",
+    "refresh:tle": "node scripts/refresh-tle-fallback.mjs",
     "lint": "eslint .",
     "format": "prettier --write ."
   },

@@ -141,6 +141,25 @@ export function clampInt(value, min, max, fallback) {
   return Math.max(min, Math.min(max, number));
 }
 
+/**
+ * Edge/browser `Cache-Control` for cacheable public proxy 200s.
+ *
+ * `s-maxage` is what Vercel's edge CDN honours, so one upstream fetch is shared
+ * across instances and viewers (a cold serverless instance no longer refetches
+ * on every request); `stale-while-revalidate` lets a PoP answer from its cached
+ * copy while it refreshes in the background. `max-age` is the browser lifetime.
+ * Omit a field to leave it out (e.g. a browser-only cache).
+ */
+export function edgeCacheControl({ maxAge, sMaxAge, staleWhileRevalidate } = {}) {
+  const parts = ['public'];
+  if (Number.isFinite(maxAge)) parts.push(`max-age=${Math.round(maxAge)}`);
+  if (Number.isFinite(sMaxAge)) parts.push(`s-maxage=${Math.round(sMaxAge)}`);
+  if (Number.isFinite(staleWhileRevalidate)) {
+    parts.push(`stale-while-revalidate=${Math.round(staleWhileRevalidate)}`);
+  }
+  return parts.join(', ');
+}
+
 const REGIONAL_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 /**
