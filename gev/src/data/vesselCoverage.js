@@ -85,10 +85,11 @@ export function normalizeAisSources(sources) {
 }
 
 /**
- * Human list of which regions the live AIS sources cover, e.g.
- * `Open Waters AIS — Singapore (1.00–1.60°N, 103.50–104.30°E); Digitraffic
- * Open AIS (Baltic Sea)`. Sources that are disabled / unconfigured / have no
- * coverage text are left out.
+ * Human list of which regions the live AIS sources cover and each source's
+ * real status, e.g. `Open Waters AIS — Singapore (1.00–1.60°N,
+ * 103.50–104.30°E) · live; Digitraffic Open AIS (Baltic Sea) · live`. Sources
+ * that are disabled / unconfigured / have no coverage text are left out; a
+ * non-live source carries its status so the panel never implies it contributes.
  * @param {ReturnType<typeof normalizeAisSources>} sources
  * @returns {string}
  */
@@ -101,7 +102,10 @@ export function aisSourceRegionSummary(sources) {
     if (!label) continue;
     const coverage = String(source.coverage).trim();
     const redundant = coverage && label.toLowerCase().includes(coverage.toLowerCase());
-    parts.push(!coverage || redundant ? label : `${label} — ${coverage}`);
+    let text = !coverage || redundant ? label : `${label} — ${coverage}`;
+    const status = String(source.status || '').trim();
+    if (status) text += ` · ${status}`;
+    parts.push(text);
   }
   return parts.join('; ');
 }

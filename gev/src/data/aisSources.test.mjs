@@ -215,6 +215,8 @@ test('buildMultiSourceAisPayload merges sources, annotates rows and never hides 
   assert.equal(sources.get('digitraffic').coverage, 'Baltic Sea');
   assert.equal(sources.get('pelyr').status, 'down');
   assert.equal(sources.get('pelyr').error, 'Pelyr API HTTP 503');
+  // A down source with zero rows stays out of the combined layer label.
+  assert.doesNotMatch(payload.sourceLabel, /Pelyr/);
 
   // Rows carry their own source labels — accuracy survives the merge.
   const owRow = payload.rows.find((row) => row.mmsi === '999000001');
@@ -268,6 +270,46 @@ test('buildMultiSourceAisPayload reports down only when every source is down', (
   assert.equal(down.rows.length, 0);
   assert.match(down.error, /HTTP 500|Digitraffic/);
   assert.equal(down.refreshing, true);
+});
+
+test('buildMultiSourceAisPayload sourceLabel names only contributing sources (Open Waters unsupported, 0 rows)', () => {
+  // The production post-PR-#26 shape: Open Waters reports "unsupported" with
+  // zero rows; Digitraffic is live. The combined layer label must not imply
+  // Open Waters contributes, while its real status stays in sources[].
+  const payload = buildMultiSourceAisPayload({
+    sources: [
+      {
+        id: 'openwaters',
+        label: 'Open Waters AIS',
+        status: 'unsupported',
+        error: 'Node WebSocket transport is unavailable',
+        coverage: 'Viewer 1.29°N 103.85°E',
+        rows: [],
+      },
+      {
+        id: 'digitraffic',
+        label: 'Digitraffic Open AIS (Baltic Sea)',
+        status: 'live',
+        coverage: 'Baltic Sea',
+        rows: [{ mmsi: '230000001', lat: 60.15, lon: 24.9 }],
+      },
+    ],
+  });
+  assert.equal(payload.status, 'live');
+  assert.equal(payload.sourceLabel, 'Digitraffic Open AIS (Baltic Sea)');
+  const ow = payload.sources.find((entry) => entry.id === 'openwaters');
+  assert.equal(ow.status, 'unsupported');
+  assert.equal(ow.rowCount, 0);
+  assert.equal(ow.error, 'Node WebSocket transport is unavailable');
+
+  // When Open Waters does deliver rows, it is named alongside Digitraffic.
+  const live = buildMultiSourceAisPayload({
+    sources: [
+      { id: 'openwaters', label: 'Open Waters AIS', status: 'live', rows: [{ mmsi: '525024097', lat: 1.29, lon: 103.85 }] },
+      { id: 'digitraffic', label: 'Digitraffic Open AIS (Baltic Sea)', status: 'live', rows: [{ mmsi: '230000001', lat: 60.15, lon: 24.9 }] },
+    ],
+  });
+  assert.equal(live.sourceLabel, 'Open Waters AIS + Digitraffic Open AIS (Baltic Sea)');
 });
 
 test('buildMultiSourceAisPayload caps rows at maxRows and sorts newest first', () => {

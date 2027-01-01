@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { WebSocketServer } from 'ws';
 
 const TEST_CACHE_DIR = path.join(os.tmpdir(), `gev-ais-multisource-${process.pid}-${Date.now()}`);
 process.env.GEV_CACHE_DIR = TEST_CACHE_DIR;
@@ -105,12 +106,17 @@ async function startStack() {
 }
 
 function resetEnv() {
+  delete process.env.VERCEL;
   delete process.env.OPENWATERS_API_TOKEN;
   delete process.env.PELYR_API_KEY;
   delete process.env.PELYR_ENABLED;
   delete process.env.OPENWATERS_URL;
   delete process.env.OPENWATERS_BOUNDING_BOXES;
   delete process.env.AISSTREAM_BOUNDING_BOXES;
+  delete process.env.OPENWATERS_INITIAL_WAIT_MS;
+  delete process.env.OPENWATERS_INITIAL_SETTLE_MS;
+  delete process.env.OPENWATERS_SERVERLESS_CACHE_MS;
+  delete process.env.OPENWATERS_SERVERLESS_RETRY_MS;
   process.env.GEV_CACHE_DIR = TEST_CACHE_DIR;
   viteConfig._resetAisLiveStateForTest();
   upstreamCalls = [];
@@ -156,8 +162,10 @@ test('Open Waters configured + Open Waters unreachable still serves Digitraffic 
     assert.equal(payload.rows[0].mmsi, '230000001');
     assert.equal(payload.rows[0].source, 'digitraffic');
     assert.equal(payload.rows[0].sourceLabel, 'Digitraffic Open AIS (Baltic Sea)');
-    assert.match(payload.sourceLabel, /Open Waters AIS/);
-    assert.match(payload.sourceLabel, /Digitraffic Open AIS/);
+    // The combined layer label only names sources that actually contribute —
+    // an unreachable Open Waters source must not make the layer read as if it
+    // were delivering. Its real status stays in sources[].
+    assert.equal(payload.sourceLabel, 'Digitraffic Open AIS (Baltic Sea)');
     assert.doesNotMatch(res.body, /AISStream/);
 
     const sources = new Map(payload.sources.map((entry) => [entry.id, entry]));
@@ -278,6 +286,202 @@ test('Pelyr enabled merges minimal rows, de-duplicates by MMSI and caches the sn
     const pelyrEntry2 = res2.json.sources.find((entry) => entry.id === 'pelyr');
     assert.equal(pelyrEntry2.status, 'live');
     assert.equal(res2.json.rows.length, 2);
+  } finally {
+    await h.close();
+    resetEnv();
+  }
+});
+
+/**
+ * Local Open Waters stand-in: accepts one ws upgrade per stream, records the
+ * upgrade headers and subscription frame, and answers a subscription with two
+ * PositionReport envelopes centred on the requested bounding box.
+ */
+async function startMockOpenWaters() {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve, reject) => {
+    wss.once('listening', resolve);
+    wss.once('error', reject);
+  });
+  const { port } = wss.address();
+  const connections = [];
+  const subscriptions = [];
+  let openCount = 0;
+  wss.on('connection', (socket, req) => {
+    openCount += 1;
+    const record = { headers: req.headers || {}, open: true, socket };
+    connections.push(record);
+    socket.on('close', () => {
+      if (record.open) {
+        record.open = false;
+        openCount -= 1;
+      }
+    });
+    socket.on('error', () => {});
+    socket.on('message', (data) => {
+      let frame = null;
+      try {
+        frame = JSON.parse(String(data));
+      } catch {
+        return;
+      }
+      subscriptions.push(frame);
+      const box = frame?.BoundingBoxes?.[0];
+      const lat = box ? (box[0][0] + box[1][0]) / 2 : 1.29;
+      const lon = box ? (box[0][1] + box[1][1]) / 2 : 103.85;
+      const timeUtc = new Date().toISOString();
+      for (const [mmsi, offset] of [[525024097, 0.01], [525024098, -0.01]]) {
+        socket.send(JSON.stringify({
+          MessageType: 'PositionReport',
+          MetaData: {
+            MMSI: mmsi,
+            ShipName: `MOCK ${mmsi}`,
+            latitude: lat + offset,
+            longitude: lon,
+            time_utc: timeUtc,
+          },
+          Message: { PositionReport: { Sog: 10.5, Cog: 95, TrueHeading: 95 } },
+        }));
+      }
+    });
+  });
+  return {
+    port,
+    url: `ws://127.0.0.1:${port}`,
+    connections,
+    subscriptions,
+    get openCount() {
+      return openCount;
+    },
+    async close() {
+      for (const record of connections) {
+        try {
+          record.socket.terminate();
+        } catch { /* already gone */ }
+      }
+      await new Promise((resolve) => wss.close(() => resolve()));
+    },
+  };
+}
+
+test('serverless (Vercel) Open Waters path: ws stream, bounded wait, cache and slot release', async () => {
+  resetEnv();
+  const ow = await startMockOpenWaters();
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = ow.url;
+  process.env.OPENWATERS_INITIAL_SETTLE_MS = '150';
+  process.env.OPENWATERS_INITIAL_WAIT_MS = '3000';
+  process.env.OPENWATERS_SERVERLESS_CACHE_MS = '60000';
+  const h = await startStack();
+  try {
+    const startedAt = Date.now();
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const elapsed = Date.now() - startedAt;
+    assert.equal(res.status, 200);
+    const payload = res.json;
+
+    const owEntry = payload.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(owEntry.status, 'live');
+    assert.equal(owEntry.rowCount, 2);
+    assert.match(owEntry.coverage, /^Viewer 1\.29°N 103\.85°E/);
+    assert.ok(owEntry.region.south <= 1.29 && owEntry.region.north >= 1.29);
+    assert.ok(owEntry.region.west <= 103.85 && owEntry.region.east >= 103.85);
+    assert.ok((owEntry.region.north - owEntry.region.south) * (owEntry.region.east - owEntry.region.west) <= 400);
+
+    const owRows = payload.rows.filter((row) => row.source === 'openwaters');
+    assert.equal(owRows.length, 2);
+    assert.ok(owRows.some((row) => row.mmsi === '525024097' && row.name === 'MOCK 525024097'));
+    assert.match(payload.sourceLabel, /Open Waters AIS/);
+    assert.match(payload.sourceLabel, /Digitraffic Open AIS/);
+    assert.doesNotMatch(res.body, /unit-test-openwaters-token/);
+
+    // One stream, one subscription frame carrying the token, the clamped viewer
+    // box (free-plan limits) and the default message types.
+    assert.equal(ow.connections.length, 1);
+    assert.equal(ow.subscriptions.length, 1);
+    const sub = ow.subscriptions[0];
+    assert.equal(sub.APIKey, 'unit-test-openwaters-token');
+    assert.deepEqual(sub.BoundingBoxes, [[
+      [owEntry.region.south, owEntry.region.west],
+      [owEntry.region.north, owEntry.region.east],
+    ]]);
+    assert.ok(sub.FilterMessageTypes.includes('PositionReport'));
+    // Identifying User-Agent on the upgrade (Open Waters free-plan request).
+    assert.match(String(ow.connections[0].headers['user-agent']), /^GodsEyeView\/0\.1 \(ais-proxy; \+https:\/\/github\.com\/Kytosyn\/gods-eye-view-grok\)$/);
+
+    // Bounded wait: the request answered shortly after the first messages
+    // instead of waiting out the full deadline.
+    assert.ok(elapsed >= 150 && elapsed < 2500, `expected a bounded wait, request took ${elapsed}ms`);
+
+    // The stream slot is released after the collection (free plan: 2 streams).
+    for (let i = 0; i < 20 && ow.openCount > 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(ow.openCount, 0, 'serverless collection must terminate its stream');
+
+    // Immediate second request for the same region is served from the cache:
+    // no second stream, no second subscription.
+    const res2 = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res2.status, 200);
+    assert.equal(ow.connections.length, 1, 'cached response must not open another stream');
+    assert.equal(ow.subscriptions.length, 1);
+    const owEntry2 = res2.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(owEntry2.status, 'live');
+    assert.equal(res2.json.rows.filter((row) => row.source === 'openwaters').length, 2);
+
+    // A viewer outside the cached box re-collects on one new stream whose
+    // subscription follows the new region.
+    const res3 = await h.request('/api/ais-live?maxRows=50&lat=52.50&lon=13.40');
+    assert.equal(res3.status, 200);
+    assert.equal(ow.connections.length, 2);
+    const sub2 = ow.subscriptions[1];
+    assert.ok(sub2.BoundingBoxes[0][0][0] <= 52.5 && sub2.BoundingBoxes[0][1][0] >= 52.5);
+    assert.ok(sub2.BoundingBoxes[0][0][1] <= 13.4 && sub2.BoundingBoxes[0][1][1] >= 13.4);
+    const owEntry3 = res3.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(owEntry3.status, 'live');
+    assert.equal(owEntry3.rowCount, 2);
+    assert.match(owEntry3.coverage, /^Viewer 52\.50°N 13\.40°E/);
+  } finally {
+    await h.close();
+    await ow.close();
+    resetEnv();
+  }
+});
+
+test('serverless (Vercel) Open Waters failure cools down instead of re-streaming per request', async () => {
+  resetEnv();
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  // An invalid URL makes the ws constructor throw synchronously — a transport
+  // failure with no network.
+  process.env.OPENWATERS_URL = 'not-a-ws-url';
+  process.env.OPENWATERS_INITIAL_WAIT_MS = '2000';
+  process.env.OPENWATERS_SERVERLESS_RETRY_MS = '60000';
+  const h = await startStack();
+  try {
+    const firstStart = Date.now();
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const firstMs = Date.now() - firstStart;
+    assert.equal(res.status, 200);
+    const ow = res.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.notEqual(ow.status, 'live');
+    assert.equal(ow.rowCount, 0);
+    // A failed connection attempt ends the wait immediately — no 2 s stall.
+    assert.ok(firstMs < 1500, `transport failure waited ${firstMs}ms`);
+    // Honest combined label: only the contributing source is named.
+    assert.equal(res.json.sourceLabel, 'Digitraffic Open AIS (Baltic Sea)');
+    assert.doesNotMatch(res.json.sourceLabel, /Open Waters AIS/);
+
+    const secondStart = Date.now();
+    const res2 = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const secondMs = Date.now() - secondStart;
+    assert.equal(res2.status, 200);
+    assert.ok(secondMs < 500, `cooldown reply took ${secondMs}ms`);
+    const ow2 = res2.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.notEqual(ow2.status, 'live');
+    assert.equal(ow2.rowCount, 0);
+    assert.match(ow2.error, /Invalid URL|unavailable/i);
   } finally {
     await h.close();
     resetEnv();

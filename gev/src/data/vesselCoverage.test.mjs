@@ -276,10 +276,36 @@ test('aisSourceRegionSummary says which regions each source covers and skips dis
     { id: 'openwaters2', label: 'Unconfigured', status: 'missing-key', coverage: 'not configured' },
   ]);
   const summary = aisSourceRegionSummary(normalized);
-  assert.match(summary, /Open Waters AIS — Singapore \(1\.00–1\.60°N, 103\.50–104\.30°E\)/);
-  assert.match(summary, /Digitraffic Open AIS \(Baltic Sea\)/);
+  assert.match(summary, /Open Waters AIS — Singapore \(1\.00–1\.60°N, 103\.50–104\.30°E\) · live/);
+  assert.match(summary, /Digitraffic Open AIS \(Baltic Sea\) · live/);
   assert.doesNotMatch(summary, /Pelyr/);
   assert.doesNotMatch(summary, /Unconfigured/);
+
+  // A non-live source carries its real status so the UI never implies it
+  // contributes (production shape: Open Waters "unsupported", 0 rows).
+  const degraded = aisSourceRegionSummary(normalizeAisSources([
+    {
+      id: 'openwaters',
+      label: 'Open Waters AIS',
+      status: 'unsupported',
+      coverage: 'Viewer 1.29°N 103.85°E',
+      rowCount: 0,
+    },
+    {
+      id: 'digitraffic',
+      label: 'Digitraffic Open AIS (Baltic Sea)',
+      status: 'live',
+      coverage: 'Baltic Sea',
+      rowCount: 757,
+    },
+  ]));
+  assert.match(degraded, /Open Waters AIS — Viewer 1\.29°N 103\.85°E · unsupported/);
+  assert.match(degraded, /Digitraffic Open AIS \(Baltic Sea\) · live/);
+  const notice = vesselCoverageNotice({ coverage: null, camera: null, count: 757, sources: [
+    { id: 'openwaters', label: 'Open Waters AIS', status: 'unsupported', coverage: 'Viewer 1.29°N 103.85°E', rowCount: 0 },
+    { id: 'digitraffic', label: 'Digitraffic Open AIS (Baltic Sea)', status: 'live', coverage: 'Baltic Sea', rowCount: 757 },
+  ] });
+  assert.match(notice.short, /Open Waters AIS — Viewer 1\.29°N 103\.85°E · unsupported/);
 });
 
 test('vesselCoverageNotice lists multi-source regions and explains an empty view', () => {
