@@ -20,6 +20,14 @@
  *        - `GET /api/geocode` (no `q`) → 400 JSON,
  *        - `POST /api/geocode` → 405 JSON,
  *        - `GET /api/firms` keyless → 200 JSON with `keyRequired: true`,
+ *        - every one of those responses (`GET /`, `GET /manifest.webmanifest`,
+ *          `/api/firms`, `/api/geocode` 400) carries the baseline security
+ *          header set (`X-Content-Type-Options: nosniff`,
+ *          `Referrer-Policy: strict-origin-when-cross-origin`,
+ *          `X-Frame-Options: SAMEORIGIN`,
+ *          `Permissions-Policy: camera=(), microphone=(), geolocation=(self)`),
+ *          and `vercel.json` declares the same header set for the filesystem
+ *          handle (static assets never reach Nitro),
  *   5. those requests wrote nothing into the repo checkout (no `.gev-cache/`,
  *      no `gev/.gev-logs/`) and nothing into the deployment tree, and the
  *      `VERCEL=1` cache root resolves outside the checkout.
@@ -44,6 +52,13 @@ const CESIUM_JS_MIN_BYTES = 1_000_000;
 const ENTRY_MIN_BYTES = 4096;
 const COMMUNITY_URL = "https://github.com/Kytosyn/gods-eye-view-grok";
 const TITLE = "God's Eye View";
+/** Baseline response headers — must match server/middleware/00-security-headers.ts and vercel.json. */
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "x-frame-options": "SAMEORIGIN",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(self)",
+};
 
 function parseArgs(argv) {
   const args = { out: DEFAULT_OUT, error: null };
@@ -216,7 +231,25 @@ async function request(baseUrl, path, { method = "GET", headers, body } = {}) {
       // leave json null — the check reports the parse failure
     }
   }
-  return { status: res.status, contentType, text, json };
+  return { status: res.status, contentType, text, json, headers: Object.fromEntries(res.headers.entries()) };
+}
+
+/** Compare a lowercase header map against SECURITY_HEADERS. */
+function securityHeaderDiff(headers) {
+  const missing = [];
+  const wrong = [];
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    const actual = headers[name];
+    if (actual === undefined) missing.push(name);
+    else if (actual !== value) wrong.push(`${name}=${JSON.stringify(actual)} (want ${JSON.stringify(value)})`);
+  }
+  return { missing, wrong, ok: missing.length === 0 && wrong.length === 0 };
+}
+
+function securityHeaderDetail(diff, headers) {
+  const sent = Object.entries(SECURITY_HEADERS).map(([name]) => `${name}=${headers[name] ?? "<missing>"}`);
+  const problems = [...diff.missing.map((name) => `missing ${name}`), ...diff.wrong];
+  return problems.length ? `${problems.join(", ")} — got ${sent.join("; ")}` : sent.join("; ");
 }
 
 function bootFunction(outputRoot) {
@@ -384,7 +417,38 @@ async function main() {
     return { ok, detail, measured: { routeIndex: index, filesystemIndex: fsIndex } };
   });
 
-  // --- 2. Cesium static bundle -------------------------------------------
+  // --- 2. baseline security headers declared for the filesystem handle ---
+  // Static assets are served by Vercel's filesystem route and never reach the
+  // Nitro middleware, so vercel.json must carry the same header set.
+  await runCheck("vercel_config_security_headers", () => {
+    const vercelPath = join(REPO_ROOT, "vercel.json");
+    if (!statOrNull(vercelPath)) return { ok: false, detail: "missing vercel.json" };
+    let vercelConfig;
+    try {
+      vercelConfig = JSON.parse(readFileSync(vercelPath, "utf8"));
+    } catch (err) {
+      return { ok: false, detail: `vercel.json is not valid JSON: ${err.message}` };
+    }
+    const entries = Array.isArray(vercelConfig?.headers) ? vercelConfig.headers : [];
+    const merged = {};
+    for (const entry of entries) {
+      if (!entry || !Array.isArray(entry.headers)) continue;
+      for (const pair of entry.headers) {
+        if (pair && typeof pair.key === "string" && typeof pair.value === "string") {
+          merged[pair.key.toLowerCase()] = pair.value;
+        }
+      }
+    }
+    const diff = securityHeaderDiff(merged);
+    const ok = entries.length > 0 && diff.ok;
+    return {
+      ok,
+      detail: `${diff.ok ? "declared" : "MISMATCH"} — ${entries.length} rule(s); ${securityHeaderDetail(diff, merged)}`,
+      measured: { rules: entries.length, headers: merged },
+    };
+  });
+
+  // --- 3. Cesium static bundle -------------------------------------------
   const cesiumDir = join(outputRoot, "static/cesium");
   await runCheck("cesium_main_bundle", () => {
     const file = join(cesiumDir, "Cesium.js");
@@ -541,7 +605,34 @@ async function main() {
       };
     });
 
-    // --- 5. nothing written to the checkout or the deployment tree -------
+    // --- 5. baseline security headers on every app-server response --------
+    const securitySpecs = [
+      { name: "security_headers_document", path: "/", status: 200, type: "text/html" },
+      { name: "security_headers_manifest", path: "/manifest.webmanifest", status: 200, type: "json" },
+      { name: "security_headers_api_firms", path: "/api/firms", status: 200, type: "json" },
+      { name: "security_headers_api_geocode_400", path: "/api/geocode", status: 400, type: "json" },
+    ];
+    for (const spec of securitySpecs) {
+      await runCheck(spec.name, async () => {
+        if (!baseUrl) return notBooted;
+        const r = await request(baseUrl, spec.path);
+        const diff = securityHeaderDiff(r.headers);
+        const shapeOk = r.status === spec.status && r.contentType.includes(spec.type);
+        const ok = shapeOk && diff.ok;
+        const sent = Object.fromEntries(
+          Object.keys(SECURITY_HEADERS).map((name) => [name, r.headers[name] ?? null]),
+        );
+        return {
+          ok,
+          detail: `status ${r.status} ${r.contentType.split(";")[0]}${
+            shapeOk ? "" : ` (want ${spec.status} ${spec.type})`
+          }; ${securityHeaderDetail(diff, r.headers)}`,
+          measured: { status: r.status, headers: sent },
+        };
+      });
+    }
+
+    // --- 6. nothing written to the checkout or the deployment tree -------
     await runCheck("no_runtime_fs_writes", async () => {
       const after = writeWatch(outputRoot);
       const changes = diffWriteWatch(before, after);
