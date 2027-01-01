@@ -1,6 +1,6 @@
 # God's Eye View — Roadmap to Production-Ready
 
-Last updated: 2027-01-01 08:30 SGT · Owner: gods-eye-view-grok (Others group, KS-5-B Hermes)
+Last updated: 2027-01-01 08:16 SGT · Owner: gods-eye-view-grok (Others group, KS-5-B Hermes)
 
 ## Mandate (Eddy)
 
@@ -11,7 +11,7 @@ tracking. Public data sources only. Repo: `Kytosyn/gods-eye-view-grok` (public).
 
 Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
 
-## Status snapshot — merged `main` at `2777016` (1 Jan 2027, 08:30 SGT)
+## Status snapshot — merged `main` at `2777016` (1 Jan 2027, 08:16 SGT)
 
 Merged on `main` (PRs #1–#7):
 
@@ -33,11 +33,13 @@ Open against `main` at snapshot time (awaiting review/merge, not yet on `main`):
 - PR #11 — CelesTrak cold-instance fallback (bundled TLE snapshot, throttle
   backoff, edge `Cache-Control`).
 - PR #12 — auth de-platform: neutral, fail-closed auth scaffold.
+- PR #13 — baseline security response headers on every app response + CI
+  assertion (CoS review cycle 4).
 
 **Deployment.** The Vercel project `kytosyns-projects/gods-eye-view-grok`
 exists; the production deployment of `main` `2777016` completed (Vercel commit
 status `success`, 2026-12-31T23:57:58Z) and answers at
-https://gods-eye-view-grok.vercel.app. Probed 1 Jan 2027 08:15 SGT:
+https://gods-eye-view-grok.vercel.app. Probed 1 Jan 2027 ~08:10 SGT:
 
 | Request to the production URL | Result |
 |---|---|
@@ -429,7 +431,7 @@ source is rarely reached live on the running server; its path is covered by the
 unit tests. Wikipedia opensearch descriptions are often empty, so the REST
 summary supplies them for the top 3 rows.
 
-## Current gaps (as of 2027-01-01 08:30 SGT, main `2777016`)
+## Current gaps (as of 2027-01-01 08:16 SGT, main `2777016`)
 
 1. **Docs not written yet (Stage 4).** No `README.md`, no root `LICENSE` (only
    `gev/LICENSE`, MIT upstream), no `docs/DATA_SOURCES.md` (referenced by
@@ -445,7 +447,7 @@ summary supplies them for the top 3 rows.
    (active fires show "KEY REQUIRED" keyless), Google Maps, Cesium ion, TomTom,
    OpenAI. Everything degrades honestly without them.
 4. **`/api/opensky` returned 502 from the production deployment** on the
-   1 Jan 2027 08:15 SGT probes (three attempts) while `/api/adsblol/mil`
+   1 Jan 2027 ~08:10 SGT probes (three attempts) while `/api/adsblol/mil`
    answered 200; needs an upstream/egress look or an optional OpenSky OAuth
    credential.
 5. **Live-URL checks are not CI gates.** CI runs typecheck, lint, build,
