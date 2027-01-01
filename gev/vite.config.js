@@ -65,6 +65,7 @@ import {
 } from './src/data/proxyHttp.js';
 import { createGeocodeProxy } from './src/data/geocodeProxy.js';
 import { createWikiProxy } from './src/data/wikiProxy.js';
+import { versionInfoHandler } from './src/data/versionInfo.js';
 
 // Preserved re-exports: these helpers were exported from this module before
 // they moved to src/data/proxyHttp.js.
@@ -7855,6 +7856,13 @@ export function gevProxyPlugins() {
     // Keyless encyclopedic search (Wikidata + Wikipedia) — GET /api/wiki.
     // Handler + contract tests live in src/data/wikiProxy.js / .test.mjs.
     createWikiProxy(),
+    // Deploy identity — GET /api/version (handler + tests in src/data/versionInfo.js).
+    {
+      name: 'gev-version',
+      configureServer(server) {
+        server.middlewares.use('/api/version', versionInfoHandler);
+      },
+    },
     militaryInstallationsProxy(),
     regionalBriefProxy(),
     weatherEffectsProxy(),

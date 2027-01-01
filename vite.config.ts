@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, cpSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,8 @@ import { gevClientDefines, gevProxyPlugins } from "./gev/vite.config.js";
 // @ts-expect-error JS helper alongside the TS vite config
 import { readCesiumVersion } from "./scripts/cesium-version.mjs";
 // @ts-expect-error JS helper alongside the TS vite config
+import { shortCommit } from "./gev/src/data/versionInfo.js";
+// @ts-expect-error JS helper alongside the TS vite config
 import { cesiumBasePath, cesiumBaseUrl } from "./gev/src/cesiumBase.js";
 
 const workspaceRoot = fileURLToPath(new URL(".", import.meta.url));
@@ -31,6 +34,30 @@ const workspaceRoot = fileURLToPath(new URL(".", import.meta.url));
 const CESIUM_VERSION = readCesiumVersion(workspaceRoot);
 const CESIUM_BASE_PATH = cesiumBasePath(CESIUM_VERSION);
 const CESIUM_BASE_URL = cesiumBaseUrl(CESIUM_VERSION);
+
+/**
+ * Deploy identity baked into the build. `VERCEL_GIT_COMMIT_SHA` is what Vercel
+ * sets for the deployment being built; a local build falls back to
+ * `git rev-parse --short HEAD`; a build with neither bakes "unknown" (the
+ * deployed function also reads `VERCEL_GIT_COMMIT_SHA` at runtime, so prod
+ * still reports its commit). `GET /api/version` and `<meta name="gev-commit">`
+ * report this value.
+ */
+function resolveBuildCommit(): string {
+  if (process.env.VERCEL_GIT_COMMIT_SHA) return process.env.VERCEL_GIT_COMMIT_SHA;
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: workspaceRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+const GEV_COMMIT = shortCommit(resolveBuildCommit());
+const GEV_BUILT_AT = new Date().toISOString();
 
 function ensureCesiumPublicAssets() {
   const src = join(workspaceRoot, "node_modules/cesium/Build/Cesium");
@@ -240,6 +267,8 @@ export default defineConfig(({ command, isPreview, mode }) => {
       ...gevClientDefines(),
       __GEV_CESIUM_VERSION__: JSON.stringify(CESIUM_VERSION),
       __GEV_CESIUM_BASE_URL__: JSON.stringify(CESIUM_BASE_URL),
+      __GEV_COMMIT__: JSON.stringify(GEV_COMMIT),
+      __GEV_BUILT_AT__: JSON.stringify(GEV_BUILT_AT),
     },
     ssr: {
       noExternal: ["cesium", "mersenne-twister"],
