@@ -1,6 +1,7 @@
 // @ts-nocheck
 import * as Cesium from 'cesium';
 import { viewportBias, placesNearViewRecovery } from './annotations/annotationResolver.js';
+import { pickWikiFlyTarget } from './data/wikiSearch.js';
 
 /**
  * Points of Interest per city.
@@ -397,6 +398,40 @@ async function keylessGeocode(viewer, query) {
 }
 
 /**
+ * Keyless encyclopedic lookup through the server's /api/wiki proxy (Wikidata
+ * wbsearchentities + P625 coordinates, Wikipedia opensearch + REST summary as
+ * the secondary source). Used only when the place geocoder has no hit, so a
+ * free-text query that is not a place name ("what is X") still resolves to the
+ * public encyclopedic entity and its coordinate. Returns null when no result
+ * carries a usable coordinate.
+ * @param {string} query
+ */
+async function keylessWikiGeocode(query) {
+  let response;
+  try {
+    response = await fetch(`/api/wiki?${new URLSearchParams({ q: query, limit: '5' })}`);
+  } catch {
+    return null;
+  }
+  if (!response.ok) return null;
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    return null;
+  }
+  const target = pickWikiFlyTarget(data?.results);
+  if (!target) return null;
+  return {
+    lat: target.lat,
+    lng: target.lon,
+    label: target.label,
+    provider: data.provider || null,
+    attribution: data.attribution || null,
+  };
+}
+
+/**
  * Geocode a place name using Google Geocoding API when a key is configured,
  * else the keyless public geocoder (/api/geocode), then fly there at a scale
  * appropriate to the request. Countries and cities use their viewport by
@@ -440,7 +475,34 @@ export async function searchAndFlyTo(viewer, query, options = {}) {
   } else {
     // Keyless public geocoder — open search works with no API keys at all.
     const keyless = await keylessGeocode(viewer, query);
-    if (!keyless) return null;
+    if (!keyless) {
+      // No place hit: fall back to the keyless encyclopedic search
+      // (/api/wiki → Wikidata + Wikipedia) for free-text what/who queries.
+      // A result with a coordinate flies there with the existing landmark
+      // framing, labelled "<entity title> — <description>". Only runs on the
+      // keyless path — a configured Google key never reaches here.
+      const wiki = await keylessWikiGeocode(query);
+      if (!wiki) return null;
+      if (!mayFly()) return CANCELLED_SEARCH;
+      const wikiDuration = finitePositive(options.duration) || 3.0;
+      const range = finitePositive(options.range) || defaultRangeForNavigationMode('precise-place');
+      const flight = flyToLandmark(viewer, wiki.lat, wiki.lng, {
+        range,
+        pitch: buildingPitch(null),
+        heading: 30,
+        buildingHeight: 30,
+        duration: wikiDuration,
+        onStart: options.onStart,
+        onComplete: options.onComplete,
+        onCancel: options.onCancel,
+      });
+      return {
+        label: wiki.label,
+        navigationMode: options.forceClose ? 'landmark-close' : 'landmark',
+        rangeM: Math.round(flight.range),
+        provider: wiki.provider,
+      };
+    }
     result = keyless;
     lat = keyless.lat;
     lng = keyless.lng;
