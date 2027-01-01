@@ -108,7 +108,7 @@ test('healthy OpenSky fetch sends identifying User-Agent + Accept and returns st
   assert.doesNotMatch(sent['User-Agent'], /bilawalsidhu/i, 'never impersonate the upstream author project');
 });
 
-test('stalled OpenSky fetch (no anchor) answers a labelled 503 degraded payload, not an opaque 502', async () => {
+test('stalled OpenSky + stalled regional fallback answers a labelled 503 degraded payload, not an opaque 502', async () => {
   _resetOpenSkyProxyStateForTest();
   const started = Date.now();
   const res = await withFetch(stallUntilAbort, () => probeOpenSky());
@@ -151,7 +151,7 @@ test('stalled OpenSky fetch with lat/lon serves the labelled adsb.lol regional s
   const body = await first.json();
   assert.equal(body.states.length, 1);
   assert.equal(first.headers.get('x-flight-source'), 'adsb.lol');
-  assert.match(first.headers.get('x-flight-coverage'), /250nm regional fallback/);
+  assert.match(first.headers.get('x-flight-coverage'), /250nm regional around 52\.5,13\.5/);
   assert.equal(first.headers.get('x-opensky-auth-mode-used'), 'adsblol-regional');
   assert.equal(first.headers.get('x-opensky-auth-reason'), 'upstream_timeout');
   assert.equal(adsbCalls.length, 1);
@@ -174,6 +174,9 @@ test('OpenSky upstream 5xx becomes the labelled degraded 503 (never the old opaq
     if (String(url).startsWith('https://opensky-network.org/')) {
       return new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } });
     }
+    if (String(url).startsWith('https://api.adsb.lol/')) {
+      return new Response('<html>503 Service Unavailable</html>', { status: 503, headers: { 'content-type': 'text/html' } });
+    }
     throw new Error(`unexpected upstream ${url}`);
   };
   const res = await withFetch(stub, () => probeOpenSky());
@@ -185,6 +188,198 @@ test('OpenSky upstream 5xx becomes the labelled degraded 503 (never the old opaq
   assert.notEqual(body.error, 'OpenSky proxy error');
   assert.equal(res.headers.get('x-opensky-auth-reason'), 'opensky_http_502');
   assert.equal(res.headers.get('retry-after'), '30');
+});
+
+test('no viewport params + stalled OpenSky serves the default home region instead of an anchorless 503', async () => {
+  // Regression (card t_e2a2bddc): the bare /api/opensky probe has no lat/lon,
+  // so the adsb.lol fallback used to be skipped entirely and every call on
+  // Vercel ended in a labelled 503. The default region is the app's home view
+  // (Austin, TX: 30.2672, -97.7431 → grid 30.25, -97.75).
+  _resetOpenSkyProxyStateForTest();
+  const adsbCalls = [];
+  const stub = async (url, init = {}) => {
+    const raw = String(url);
+    if (raw.startsWith('https://opensky-network.org/')) return stallUntilAbort(raw, init);
+    if (raw.startsWith('https://api.adsb.lol/')) {
+      adsbCalls.push(raw);
+      return jsonResponse(ADSB_LOL_REGIONAL);
+    }
+    throw new Error(`unexpected upstream ${raw}`);
+  };
+  const res = await withFetch(stub, () => probeOpenSky());
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-flight-source'), 'adsb.lol');
+  assert.equal(res.headers.get('x-opensky-auth-reason'), 'upstream_timeout');
+  assert.match(res.headers.get('x-flight-coverage'), /250nm regional around 30\.25,-97\.75/);
+  assert.equal(adsbCalls.length, 1);
+  assert.equal(adsbCalls[0], 'https://api.adsb.lol/v2/lat/30.25/lon/-97.75/dist/250');
+  assert.equal((await res.json()).states.length, 1);
+});
+
+test('bbox query forwards lamin/lomin/lamax/lomax to OpenSky and never reads or poisons the worldwide cache', async () => {
+  _resetOpenSkyProxyStateForTest();
+  const calls = [];
+  const stub = async (url) => {
+    calls.push(String(url));
+    return jsonResponse(OPEN_SKY_OK);
+  };
+  const boxed = await withFetch(stub, () => probeOpenSky('?lamin=51&lomin=0&lamax=52&lomax=2'));
+  assert.equal(boxed.status, 200);
+  assert.equal(
+    calls[0],
+    'https://opensky-network.org/api/states/all?extended=1&lamin=51&lomin=0&lamax=52&lomax=2',
+  );
+  assert.equal(boxed.headers.get('x-flight-coverage'), 'requested bbox 51,0..52,2');
+  assert.equal((await boxed.json()).states.length, 2);
+
+  // A different box must not be answered from the shared snapshot cache…
+  const otherBox = await withFetch(stub, () => probeOpenSky('?lamin=40&lomin=-75&lamax=41&lomax=-73'));
+  assert.equal(otherBox.status, 200);
+  assert.equal(calls.length, 2, 'a bbox answer must not be cached as the worldwide snapshot');
+  assert.match(calls[1], /lamin=40&lomin=-75&lamax=41&lomax=-73$/);
+
+  // …and a bbox answer must not displace the worldwide snapshot either.
+  const worldwide = await withFetch(stub, () => probeOpenSky());
+  assert.equal(worldwide.status, 200);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2], 'https://opensky-network.org/api/states/all?extended=1');
+});
+
+test('bbox query with stalled OpenSky serves adsb.lol around the box centre and filters states to the box', async () => {
+  _resetOpenSkyProxyStateForTest();
+  const adsbCalls = [];
+  const adsbPayload = {
+    now: Math.floor(Date.now() / 1000),
+    ac: [
+      { hex: '8a04a8', flight: 'CTV523', lat: 1.3571, lon: 103.9839, alt_baro: 0, gs: 4, track: 253, seen: 1, seen_pos: 1 },
+      { hex: '761234', flight: 'OUTSIDE', lat: 4.5, lon: 106.5, alt_baro: 30000, gs: 420, track: 90, seen: 1, seen_pos: 1 },
+    ],
+  };
+  const stub = async (url, init = {}) => {
+    const raw = String(url);
+    if (raw.startsWith('https://opensky-network.org/')) {
+      assert.match(raw, /lamin=1&lomin=103&lamax=2&lomax=104$/, 'bbox must be forwarded even when OpenSky stalls');
+      return stallUntilAbort(raw, init);
+    }
+    if (raw.startsWith('https://api.adsb.lol/')) {
+      adsbCalls.push(raw);
+      return jsonResponse(adsbPayload);
+    }
+    throw new Error(`unexpected upstream ${raw}`);
+  };
+  const res = await withFetch(stub, () => probeOpenSky('?lamin=1&lomin=103&lamax=2&lomax=104'));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-flight-source'), 'adsb.lol');
+  // Centre 1.5,103.5; half-diagonal ≈ 42.45 nm → radius 43 covers the box.
+  assert.equal(adsbCalls.length, 1);
+  assert.equal(adsbCalls[0], 'https://api.adsb.lol/v2/lat/1.5/lon/103.5/dist/43');
+  assert.equal(res.headers.get('x-flight-count'), '1');
+  assert.match(res.headers.get('x-flight-coverage'), /43nm regional around 1\.5,103\.5, filtered to requested bbox 1,103\.\.2,104/);
+  const body = await res.json();
+  assert.equal(body.states.length, 1);
+  assert.equal(body.states[0][0], '8a04a8');
+  assert.ok(body.states[0][5] >= 103 && body.states[0][5] <= 104, 'longitude inside the requested bbox');
+  assert.ok(body.states[0][6] >= 1 && body.states[0][6] <= 2, 'latitude inside the requested bbox');
+});
+
+test('VERCEL=1: the regional adsb.lol source answers first and OpenSky is not attempted', async () => {
+  // Vercel→OpenSky stalls on every cold function (measured >4.5 s); adsb.lol
+  // answers from the same egress in ~0.4 s, so the regional source is primary
+  // there. Regression for card t_e2a2bddc.
+  _resetOpenSkyProxyStateForTest();
+  process.env.VERCEL = '1';
+  try {
+    const openSkyCalls = [];
+    const adsbCalls = [];
+    const stub = async (url, init = {}) => {
+      const raw = String(url);
+      if (raw.startsWith('https://opensky-network.org/')) {
+        openSkyCalls.push(raw);
+        return stallUntilAbort(raw, init);
+      }
+      if (raw.startsWith('https://api.adsb.lol/')) {
+        adsbCalls.push(raw);
+        return jsonResponse(ADSB_LOL_REGIONAL);
+      }
+      throw new Error(`unexpected upstream ${raw}`);
+    };
+    const res = await withFetch(stub, () => probeOpenSky('?lat=52.5200&lon=13.4050'));
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).states.length, 1);
+    assert.equal(res.headers.get('x-flight-source'), 'adsb.lol');
+    assert.equal(res.headers.get('x-opensky-auth-mode-used'), 'adsblol-regional');
+    assert.equal(res.headers.get('x-opensky-auth-reason'), 'regional_primary_vercel');
+    assert.equal(openSkyCalls.length, 0, 'OpenSky must not stall a Vercel request that adsb.lol can answer');
+    assert.equal(adsbCalls.length, 1);
+
+    // A bare probe is answered too, from the default home region.
+    const bare = await withFetch(stub, () => probeOpenSky());
+    assert.equal(bare.status, 200);
+    assert.equal(adsbCalls.length, 2);
+    assert.equal(adsbCalls[1], 'https://api.adsb.lol/v2/lat/30.25/lon/-97.75/dist/250');
+  } finally {
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL=1: when adsb.lol fails the OpenSky primary is tried, with a single regional attempt', async () => {
+  _resetOpenSkyProxyStateForTest();
+  process.env.VERCEL = '1';
+  try {
+    const calls = [];
+    const stub = async (url, init = {}) => {
+      const raw = String(url);
+      if (raw.startsWith('https://opensky-network.org/')) {
+        calls.push(raw);
+        return jsonResponse(OPEN_SKY_OK);
+      }
+      if (raw.startsWith('https://api.adsb.lol/')) {
+        calls.push(raw);
+        return new Response('<html>503 Service Unavailable</html>', { status: 503, headers: { 'content-type': 'text/html' } });
+      }
+      throw new Error(`unexpected upstream ${raw}`);
+    };
+    const res = await withFetch(stub, () => probeOpenSky('?lat=52.5200&lon=13.4050'));
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).states.length, 2);
+    assert.equal(res.headers.get('x-opensky-auth-mode-used'), 'anon');
+    assert.equal(calls.filter((c) => c.startsWith('https://api.adsb.lol/')).length, 1);
+    assert.equal(calls.filter((c) => c.startsWith('https://opensky-network.org/')).length, 1);
+    assert.equal(calls[calls.length - 1], 'https://opensky-network.org/api/states/all?extended=1');
+  } finally {
+    delete process.env.VERCEL;
+  }
+});
+
+test('VERCEL=1: when both sources fail the labelled 503 is returned without a second regional attempt', async () => {
+  _resetOpenSkyProxyStateForTest();
+  process.env.VERCEL = '1';
+  try {
+    const adsbCalls = [];
+    const openSkyCalls = [];
+    const stub = async (url, init = {}) => {
+      const raw = String(url);
+      if (raw.startsWith('https://opensky-network.org/')) {
+        openSkyCalls.push(raw);
+        return stallUntilAbort(raw, init);
+      }
+      if (raw.startsWith('https://api.adsb.lol/')) {
+        adsbCalls.push(raw);
+        return new Response('<html>503 Service Unavailable</html>', { status: 503, headers: { 'content-type': 'text/html' } });
+      }
+      throw new Error(`unexpected upstream ${raw}`);
+    };
+    const res = await withFetch(stub, () => probeOpenSky('?lat=52.5200&lon=13.4050'));
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.equal(body.degraded, true);
+    assert.equal(body.reason, 'upstream_timeout');
+    assert.equal(res.headers.get('x-flight-degraded'), 'upstream-unavailable');
+    assert.equal(adsbCalls.length, 1, 'the regional source was already tried first — do not retry it');
+    assert.equal(openSkyCalls.length, 1);
+  } finally {
+    delete process.env.VERCEL;
+  }
 });
 
 test('Overpass fan-out sends Accept + User-Agent and rotates past a 406 refusal', async () => {
