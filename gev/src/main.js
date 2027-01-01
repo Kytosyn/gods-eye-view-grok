@@ -180,9 +180,9 @@ async function initInternal() {
 
     // Register per-layer data attribution into the "Data attribution" popover.
     // Required by each source's license (ODbL, CC BY-NC-SA, NASA FIRMS, etc.);
-    // strings are verbatim from DATA_SOURCES.md. Static + always-present in the
+    // strings mirror docs/DATA_SOURCES.md. Static + always-present in the
     // expandable bottom-left credit lightbox (showOnScreen=false), so they never
-    // clutter the on-globe line. See docs/pre-ship-audit-2026-07-01.md H11.
+    // clutter the on-globe line.
     registerDataCredits(viewer);
 
     // Hide Cesium's default globe — Google Photorealistic 3D Tiles provide their own
