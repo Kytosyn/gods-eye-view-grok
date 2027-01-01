@@ -18,29 +18,36 @@
  *      `/api/tomtom/status` `hasKey:false`,
  *   6. terrain heights respond 200, and the realtime debug-log endpoint
  *      accepts a POST (204) without needing a writable production filesystem.
+ *   7. deploy identity: `GET /api/version` → 200 JSON `{name, commit, builtAt}`
+ *      with `Cache-Control: no-store`; the printed commit is compared against
+ *      `--expect-commit <sha>` or `GITHUB_SHA` (GitHub Actions) only — a plain
+ *      local run reports the commit without failing on mismatch.
  *
  * Usage:
  *   node scripts/api-smoke.mjs [--url http://127.0.0.1:8080] [--out artifacts/api-smoke]
+ *                              [--expect-commit <sha>]
  * Exit code 0 = all checks pass, 1 = at least one failed. Writes report.json.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { shortCommit } from "../gev/src/data/versionInfo.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_URL = "http://127.0.0.1:8080";
 
 function parseArgs(argv) {
-  const args = { url: DEFAULT_URL, out: join(REPO_ROOT, "artifacts/api-smoke"), error: null };
+  const args = { url: DEFAULT_URL, out: join(REPO_ROOT, "artifacts/api-smoke"), expectCommit: "", error: null };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
-    if (key === "--url" || key === "--out") {
+    if (key === "--url" || key === "--out" || key === "--expect-commit") {
       const value = argv[i + 1];
       if (!value) {
         args.error = `${key} needs a value`;
         return args;
       }
-      args[key.slice(2)] = value;
+      if (key === "--expect-commit") args.expectCommit = value;
+      else args[key.slice(2)] = value;
       i++;
     } else {
       args.error = `unknown argument: ${key}`;
@@ -48,6 +55,18 @@ function parseArgs(argv) {
     }
   }
   return args;
+}
+
+/**
+ * Commit the deploy is expected to report, or null when the run is a plain
+ * local smoke (report-only): an explicit `--expect-commit` wins, then
+ * `GITHUB_SHA` when the script runs inside GitHub Actions.
+ */
+function resolveExpectCommit(args) {
+  const explicit = String(args.expectCommit ?? "").trim();
+  if (explicit) return explicit;
+  const fromActions = String(process.env.GITHUB_SHA ?? "").trim();
+  return fromActions || null;
 }
 
 async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs = 60000 } = {}) {
@@ -88,7 +107,7 @@ async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs
 const CESIUM_MIN_MAX_AGE_S = 604800;
 
 /** Each check returns { ok, detail, measured? }. */
-function buildChecks(baseUrl) {
+function buildChecks(baseUrl, { expectCommit = null } = {}) {
   const overpassQuery = "data=" + encodeURIComponent(
     "[out:json][timeout:10];node(around:100,52.5200,13.4050)[\"amenity\"=\"cafe\"];out 1;",
   );
@@ -135,6 +154,44 @@ function buildChecks(baseUrl) {
             main.cacheControl || null,
           )} (need max-age>=${CESIUM_MIN_MAX_AGE_S}), Workers ${worker.status} ${worker.text.length}B`,
           measured: { base, cacheControl: main.cacheControl || null, maxAge },
+        };
+      },
+    },
+    {
+      name: "api_version",
+      async run() {
+        // Deploy identity: which commit the running build reports. The commit
+        // is always printed; it only fails on mismatch when an expected commit
+        // was supplied (--expect-commit or GITHUB_SHA inside GitHub Actions).
+        const r = await request(baseUrl, "/api/version", { timeoutMs: 15000 });
+        const payload = r.json ?? {};
+        const shapeOk =
+          typeof payload.name === "string" &&
+          typeof payload.commit === "string" &&
+          typeof payload.builtAt === "string";
+        const noStore = /no-store/i.test(r.cacheControl);
+        const expected = expectCommit ? shortCommit(expectCommit) : null;
+        const measuredShort = shortCommit(payload.commit);
+        const expectedOk = expected === null ? true : expected !== "unknown" && measuredShort === expected;
+        const ok =
+          r.status === 200 && r.contentType.includes("json") && shapeOk && noStore && expectedOk;
+        return {
+          ok,
+          detail:
+            `status ${r.status}, name ${JSON.stringify(payload.name ?? null)}, commit ${JSON.stringify(
+              payload.commit ?? null,
+            )}, builtAt ${JSON.stringify(payload.builtAt ?? null)}` +
+            (expected === null
+              ? ", no expected commit (report only)"
+              : `, expected ${expected}${expectedOk ? "" : " MISMATCH"}`) +
+            (noStore ? "" : ", cache-control is not no-store"),
+          measured: {
+            name: payload.name ?? null,
+            commit: payload.commit ?? null,
+            builtAt: payload.builtAt ?? null,
+            expected,
+            cacheControl: r.cacheControl || null,
+          },
         };
       },
     },
@@ -316,7 +373,7 @@ async function main() {
   if (!/^https?:\/\//.test(baseUrl)) baseUrl = `http://${baseUrl}`;
   baseUrl = baseUrl.replace(/\/?$/, "/");
 
-  const checks = buildChecks(baseUrl);
+  const checks = buildChecks(baseUrl, { expectCommit: resolveExpectCommit(args) });
   const results = [];
   for (const check of checks) {
     try {

@@ -42,3 +42,8 @@ declare module "*.html?raw" {
   const html: string;
   export default html;
 }
+
+// Build-time deploy identity injected by vite.config.ts `define`
+// (gev/src/data/versionInfo.js).
+declare const __GEV_COMMIT__: string | undefined;
+declare const __GEV_BUILT_AT__: string | undefined;

@@ -26,6 +26,10 @@
  *        - `GET /api/geocode` (no `q`) → 400 JSON,
  *        - `POST /api/geocode` → 405 JSON,
  *        - `GET /api/firms` keyless → 200 JSON with `keyRequired: true`,
+ *        - `GET /api/version` → 200 JSON `{name:"gods-eye-view", commit, builtAt}`
+ *          with `Cache-Control: no-store`, commit matching the built checkout
+ *          (or `VERCEL_GIT_COMMIT_SHA`), `POST /api/version` → 405 JSON, and
+ *          the document's `<meta name="gev-commit">` equals the API commit,
  *   5. those requests wrote nothing into the repo checkout (no `.gev-cache/`,
  *      no `gev/.gev-logs/`) and nothing into the deployment tree, and the
  *      `VERCEL=1` cache root resolves outside the checkout.
@@ -38,12 +42,13 @@
  * assertion is printed and listed on the last line). Writes `report.json`
  * into `--out`.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readCesiumVersion } from "./cesium-version.mjs";
 import { cesiumBasePath, cesiumBaseUrl } from "../gev/src/cesiumBase.js";
+import { shortCommit } from "../gev/src/data/versionInfo.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_OUT = join(REPO_ROOT, "artifacts/deploy-artifact");
@@ -224,7 +229,41 @@ async function request(baseUrl, path, { method = "GET", headers, body } = {}) {
       // leave json null — the check reports the parse failure
     }
   }
-  return { status: res.status, contentType, text, json };
+  return { status: res.status, contentType, text, json, cacheControl: res.headers.get("cache-control") || "" };
+}
+
+/** Short commit of the checkout the artifact was built from. */
+function gitHeadCommit(root) {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Commit the built function must report: `VERCEL_GIT_COMMIT_SHA` when the boot
+ * env carries it (runtime precedence), else the checkout's HEAD (what
+ * `vite.config.ts` baked at build time).
+ */
+function expectedDeployCommit() {
+  const fromEnv = shortCommit(process.env.VERCEL_GIT_COMMIT_SHA);
+  if (fromEnv !== "unknown") return fromEnv;
+  return shortCommit(gitHeadCommit(REPO_ROOT));
+}
+
+/** Content of the `<meta name="gev-commit">` tag in an HTML document, or null. */
+function documentCommitMeta(html) {
+  for (const tag of String(html ?? "").match(/<meta\b[^>]*>/gi) ?? []) {
+    if (!/\bname\s*=\s*["']gev-commit["']/i.test(tag)) continue;
+    const content = /\bcontent\s*=\s*["']([^"']*)["']/i.exec(tag);
+    if (content) return content[1];
+  }
+  return null;
 }
 
 function bootFunction(outputRoot) {
@@ -663,6 +702,80 @@ async function main() {
         ok,
         detail: `status ${r.status} ${r.contentType.split(";")[0]}, body ${r.text.slice(0, 120)}`,
         measured: { status: r.status, error: r.json?.error ?? null },
+      };
+    });
+
+    await runCheck("api_version_endpoint", async () => {
+      if (!baseUrl) return notBooted;
+      const r = await request(baseUrl, "/api/version");
+      const payload = r.json ?? {};
+      const expected = expectedDeployCommit();
+      const shapeOk =
+        payload.name === "gods-eye-view" &&
+        typeof payload.commit === "string" &&
+        typeof payload.builtAt === "string";
+      const cacheOk = /no-store/i.test(r.cacheControl);
+      const commitOk =
+        expected === "unknown"
+          ? payload.commit === "unknown" || /^[0-9a-f]{7,40}$/.test(String(payload.commit))
+          : payload.commit === expected;
+      const builtAtOk =
+        payload.builtAt === "unknown" || !Number.isNaN(Date.parse(String(payload.builtAt)));
+      const ok =
+        r.status === 200 && r.contentType.includes("json") && shapeOk && cacheOk && commitOk && builtAtOk;
+      return {
+        ok,
+        detail: `status ${r.status} ${r.contentType.split(";")[0]}, name ${JSON.stringify(
+          payload.name ?? null,
+        )}, commit ${JSON.stringify(payload.commit ?? null)} (expected ${expected}), builtAt ${JSON.stringify(
+          payload.builtAt ?? null,
+        )}, cache-control ${JSON.stringify(r.cacheControl || null)}`,
+        measured: {
+          status: r.status,
+          name: payload.name ?? null,
+          commit: payload.commit ?? null,
+          expected,
+          builtAt: payload.builtAt ?? null,
+          cacheControl: r.cacheControl || null,
+        },
+      };
+    });
+
+    await runCheck("api_version_post_405", async () => {
+      if (!baseUrl) return notBooted;
+      const r = await request(baseUrl, "/api/version", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const ok = r.status === 405 && r.contentType.includes("json") && typeof r.json?.error === "string";
+      return {
+        ok,
+        detail: `status ${r.status} ${r.contentType.split(";")[0]}, body ${r.text.slice(0, 120)}`,
+        measured: { status: r.status, error: r.json?.error ?? null },
+      };
+    });
+
+    await runCheck("document_commit_meta", async () => {
+      if (!baseUrl) return notBooted;
+      const doc = await request(baseUrl, "/");
+      const metaCommit = documentCommitMeta(doc.text);
+      const api = await request(baseUrl, "/api/version");
+      const payload = api.json ?? {};
+      const ok =
+        doc.status === 200 &&
+        metaCommit !== null &&
+        /^[0-9a-f]{7,40}$/.test(metaCommit) &&
+        metaCommit === payload.commit;
+      return {
+        ok,
+        detail:
+          metaCommit === null
+            ? `document (${doc.status}) has no <meta name="gev-commit">`
+            : `<meta name="gev-commit" content="${metaCommit}"> vs /api/version commit ${JSON.stringify(
+                payload.commit ?? null,
+              )}`,
+        measured: { metaCommit, apiCommit: payload.commit ?? null, apiStatus: api.status },
       };
     });
 

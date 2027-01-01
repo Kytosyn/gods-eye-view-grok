@@ -2,6 +2,7 @@ import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-r
 import { AuthProvider } from "@/lib/auth/provider";
 import appCss from "../styles.css?url";
 import { CESIUM_BASE_URL } from "../../gev/src/cesiumBase.js";
+import { resolveVersionInfo } from "../../gev/src/data/versionInfo.js";
 
 const APP_NAME = "God's Eye View";
 
@@ -12,6 +13,9 @@ export const Route = createRootRoute({
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: APP_NAME },
       { name: "theme-color", content: "#0a0a0f" },
+      // Deploy identity: the commit the served build was built from — same
+      // value as GET /api/version, so prod state is verifiable from the page.
+      { name: "gev-commit", content: resolveVersionInfo().commit },
       {
         name: "description",
         content:
