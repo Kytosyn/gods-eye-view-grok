@@ -1,16 +1,18 @@
 import { genericOAuthClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/react";
 import { runPreSignInSignOut, runSignOut } from "../../../scripts/sign-out-plan.mjs";
-import { GROK_PROVIDERS } from "./providers";
+import { authFlagEnabled } from "./config";
+import { AUTH_PROVIDERS } from "./providers";
 
 /**
  * Better Auth client for this React SPA (browser-side).
  *
- * Talks to this app's OWN Better Auth at same-origin `/api/auth/*`. In the live
- * preview the app is an embedded iframe with PARTITIONED cookies, so after a
+ * Talks to this app's OWN Better Auth at same-origin `/api/auth/*`.
+ *
+ * When the app runs in an embedded iframe with PARTITIONED cookies, after a
  * popup sign-in it can't read the session cookie — it authenticates with a
  * bearer token instead (captured from the popup, see `signIn`). The `onRequest`
- * hook attaches that token when present; when deployed (cookie auth) no token
+ * hook attaches that token when present; when top-level (cookie auth) no token
  * is stored, so nothing changes.
  *
  * To sign out call `signOut()` below, NOT `authClient.signOut()`: the raw call
@@ -29,25 +31,25 @@ export const authClient = createAuthClient({
 });
 
 /**
- * True when sign-in UI should be shown — i.e. whenever `VITE_AUTH_ENABLED` is
- * not `"false"`. The shipped template sets it to `"false"`
- * (`.grok/app-env.json`), which selects the dev user (see `use-current-user`);
- * with the key removed, sign-in is real in preview (baked preview client) and
- * when deployed (injected per-app client).
+ * True when sign-in UI should be shown — only for an explicit
+ * `VITE_AUTH_ENABLED=true` (fail-closed). The repo ships `app-env.json` with
+ * `"false"`, which selects the dev user (see `use-current-user`); the server
+ * additionally requires a deployer-supplied `AUTH_ISSUER` / `AUTH_CLIENT_ID` /
+ * `AUTH_CLIENT_SECRET` before it enforces sessions (see `server.ts`).
  */
-export const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
+export const authEnabled = authFlagEnabled(import.meta.env.VITE_AUTH_ENABLED);
 
 /** The upstream providers to render sign-in buttons for. */
-export { GROK_PROVIDERS };
+export { AUTH_PROVIDERS };
 
-// ── Live-preview bearer token ────────────────────────────────────────────────
-// The embedded preview iframe has partitioned cookies, so we keep the session's
-// bearer token in sessionStorage and attach it to every Better Auth request (and
-// to server functions, via `@/lib/auth/middleware`). Empty everywhere except the
-// preview after a popup sign-in, so the cookie path is untouched elsewhere.
-const BEARER_KEY = "grok-auth.bearer-token";
+// ── Embedded-iframe bearer token ─────────────────────────────────────────────
+// An embedded iframe has partitioned cookies, so we keep the session's bearer
+// token in sessionStorage and attach it to every Better Auth request (and to
+// server functions, via `@/lib/auth/middleware`). Empty everywhere except the
+// iframe after a popup sign-in, so the cookie path is untouched elsewhere.
+const BEARER_KEY = "app-auth.bearer-token";
 
-/** The stored preview bearer token, or null. */
+/** The stored embedded-iframe bearer token, or null. */
 export function getBearerToken(): string | null {
   if (typeof window === "undefined") return null;
   try {
@@ -68,30 +70,34 @@ function setBearerToken(token: string | null): void {
 }
 
 /**
- * The sandbox live preview runs this app inside an iframe on a `*.grok-sandbox.com`
- * host, where a full-page redirect to the broker can't work — so sign-in uses a
- * popup there and a normal redirect everywhere else.
+ * True when the app is running inside an iframe. A full-page redirect to the
+ * OAuth broker cannot work there (partitioned cookies), so sign-in uses a
+ * popup and a bearer token; top-level pages use a normal redirect.
  */
-function inLivePreview(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    window.location.hostname.endsWith(".grok-sandbox.com")
-  );
+function inEmbeddedFrame(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    // Cross-origin parent blocks the comparison — that is an iframe too.
+    return true;
+  }
 }
 
 /** Message the popup posts back to the opener once sign-in completes. */
-type PopupMessage = { source: "grok-auth-popup"; token: string | null; error?: string };
+type PopupMessage = { source: "app-auth-popup"; token: string | null; error?: string };
 
 /**
- * Start sign-in with one upstream provider (`providerId` from `GROK_PROVIDERS`),
- * federating through the Grok auth broker.
+ * Start sign-in with one upstream provider (`providerId` from `AUTH_PROVIDERS`),
+ * federating through the configured OAuth broker.
  *
- * - **Live preview** (`*.grok-sandbox.com` iframe): opens a POPUP to
- *   `/auth/popup`, served by the template Vite plugin (see `vite.config.ts` +
- *   `popup.server.ts`) — 302s to the broker/upstream login (no app chrome) and,
- *   on return, posts the session bearer token back. We store it and refresh the
- *   session; no top-level navigation of the iframe to the broker.
- * - **Deployed** (and local non-iframe): a normal full-page redirect into the broker.
+ * - **Embedded iframe**: opens a POPUP to `/auth/popup`, served by the Vite
+ *   plugin (see `vite.config.ts` + `popup.server.ts`) — 302s to the
+ *   broker/upstream login (no app chrome) and, on return, posts the session
+ *   bearer token back. We store it and refresh the session; no top-level
+ *   navigation of the iframe to the broker.
+ * - **Top-level** (deployed, and local dev): a normal full-page redirect into
+ *   the broker.
  *
  * Either way it clears any existing local session FIRST so switching providers
  * actually switches identity.
@@ -105,22 +111,22 @@ export async function signIn(
 
   // Open the popup SYNCHRONOUSLY on the user gesture — before any await
   // (including signOut). Awaiting first drops user-gesture privilege in some
-  // browsers when the opener is a cross-origin live-preview iframe.
-  const popup = inLivePreview() ? openSignInPopup(providerId) : null;
+  // browsers when the opener is a cross-origin iframe.
+  const popup = inEmbeddedFrame() ? openSignInPopup(providerId) : null;
 
   // Clear any prior session so switching providers actually switches identity.
   // Bounded because the popup is already open — a request that never settles
   // would leave it hanging — but bounded PER ENVIRONMENT: only the server can
-  // end a deployed session, so cutting it short at the preview's 1.5s would
+  // end a top-level session, so cutting it short at the iframe's 1.5s would
   // start OAuth with the old session still live.
   await runPreSignInSignOut({
-    livePreview: inLivePreview(),
+    livePreview: inEmbeddedFrame(),
     hasBearer: Boolean(getBearerToken()),
     requestSignOut: () => authClient.signOut(),
     clearToken: () => setBearerToken(null),
   });
 
-  if (inLivePreview()) {
+  if (inEmbeddedFrame()) {
     if (!popup) throw new Error("Pop-up blocked — allow pop-ups for sign-in");
     const token = await waitForPopupToken(popup);
     if (!token) throw new Error("Sign-in was cancelled or failed");
@@ -154,8 +160,8 @@ export async function signIn(
 
 /**
  * Open `/auth/popup` in a new window. Must run synchronously inside the click
- * handler (no await before this). The path is served by the template Vite
- * plugin (`authPopupPlugin` in vite.config.ts) — NOT by a React route.
+ * handler (no await before this). The path is served by the Vite plugin
+ * (`authPopupPlugin` in vite.config.ts) — NOT by a React route.
  *
  * Opens the real URL directly (not about:blank → assign). From a cross-origin
  * iframe the about:blank dance often fails on the first click and the window
@@ -165,7 +171,7 @@ function openSignInPopup(providerId: string): Window | null {
   const origin = window.location.origin;
   const url = `${origin}/auth/popup?providerId=${encodeURIComponent(providerId)}`;
   // Unique name per attempt so a prior attempt stuck on the SPA is not reused.
-  const name = `grok-signin-${Date.now()}`;
+  const name = `app-signin-${Date.now()}`;
   return window.open(url, name, "popup,width=500,height=650");
 }
 
@@ -187,7 +193,7 @@ function waitForPopupToken(popup: Window): Promise<string | null> {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== origin) return;
       const data = event.data as PopupMessage | undefined;
-      if (!data || data.source !== "grok-auth-popup") return;
+      if (!data || data.source !== "app-auth-popup") return;
       settle(data.token ?? null);
     };
     // Fallback when the user dismisses the popup. Grace period lets the
@@ -207,7 +213,8 @@ function waitForPopupToken(popup: Window): Promise<string | null> {
 }
 
 /**
- * Sign out of THIS app's local session, clear the preview token, then redirect.
+ * Sign out of THIS app's local session, clear the stored bearer token, then
+ * redirect.
  *
  * Use this, never `authClient.signOut()` — see the note on `authClient`.
  * Sequencing lives in `scripts/sign-out-plan.mjs` so it can be unit-tested.
@@ -215,12 +222,12 @@ function waitForPopupToken(popup: Window): Promise<string | null> {
  * **Rejects when deployed if the server never confirms.** There the session is
  * an HttpOnly cookie only the server can clear, so redirecting anyway would
  * report a sign-out that did not happen. `<UserButton />` handles that for you;
- * a hand-rolled control must catch it and let the visitor retry. In the live
- * preview the local clear is sufficient, so it always resolves.
+ * a hand-rolled control must catch it and let the visitor retry. Inside an
+ * embedded iframe the local clear is sufficient, so it always resolves.
  */
 export async function signOut(redirectTo = "/"): Promise<void> {
   await runSignOut({
-    livePreview: inLivePreview(),
+    livePreview: inEmbeddedFrame(),
     hasBearer: Boolean(getBearerToken()),
     // Better Auth resolves with `{ error }` instead of rejecting, so surface a
     // failed response as a rejection for the sequence to act on.

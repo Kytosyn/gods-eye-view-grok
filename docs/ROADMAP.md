@@ -369,6 +369,41 @@ Acceptance checks:
   decision: `--kyt-btn--secondary` uses `--kyt-border-control`); the GEV skin
   itself stays its own visual language.
 
+## Auth de-platforming (CoS review cycle 4, 1 Jan 2027, card t_890dbbc4)
+
+The auth layer no longer carries the upstream platform's live-preview broker
+scaffold; the public tree is neutral and fail-closed:
+
+- **Removed** `src/lib/auth/preview.ts` (committed live-preview OAuth client
+  secret and client id, the default issuer and the sandbox host allowlist) and
+  every default that referenced it. The tree carries no secret, token or
+  credential string. Note: the removed preview secret is still in older git
+  history — revoke/rotate that preview client upstream if it is still live.
+- **Fail-closed auth**: sign-in is configured only when `VITE_AUTH_ENABLED=true`
+  **and** the deployer supplies `AUTH_ISSUER`, `AUTH_CLIENT_ID` and
+  `AUTH_CLIENT_SECRET`. Missing any one leaves auth off (dev user, or
+  fail-closed reject when `DATABASE_URL` is set). Predicate lives in
+  `src/lib/auth/config.ts` and is mirrored by `scripts/check-auth-invariant.mjs`.
+  The host sandbox allowlist and `*.grok-sandbox.com` client branch are gone;
+  the dynamic baseURL trusts loopback hosts only, and the popup/bearer flow is
+  keyed off being in an iframe instead of a hostname.
+- **Neutral names**: providers are `google` / `x` (`AUTH_PROVIDERS`), session and
+  bearer cookies/keys are `__Host-app-auth.*` / `app-auth.*`, the popup message
+  source is `app-auth-popup`, the gate provider is `gate` and its account issuer
+  is the resolved gate issuer or `AUTH_ISSUER` (no hardcoded platform issuer).
+- **Build flag moved**: `app-env.json` (`{"VITE_AUTH_ENABLED":"false"}`) now sits
+  at the repo root; the `.grok/` directory is no longer tracked and the
+  `.gitignore` exception for it is gone.
+- **Gate**: `scripts/brand-check.mjs` (`findPlatformMentions`) scans the repo
+  outside `docs/` and attribution files for the removed platform auth tokens;
+  `scripts/brand-check.test.mjs` asserts zero hits and unit-tests the scanner.
+
+Verified (1 Jan 2027, card t_890dbbc4): `npm run typecheck`, `npm run lint`,
+`npm run build`, `npm run check:deploy` (14/14) and `npm test` (309 tests, 305
+pass, 4 skipped, 0 fail; build present so `built-chrome` ran 2/2) all pass;
+`git grep -nE 'grok\.com|auth\.grok\.me|grok-sandbox|grok_preview|grok-auth|GROK_AUTH'`
+matches only this ROADMAP history note.
+
 ## Current gaps (as of 2027-01-01)
 
 1. **No README, no docs/, no root LICENSE, no CI.** `gev/LICENSE` is the only
