@@ -495,6 +495,33 @@ export function createAisStreamAdapter(options) {
     runActions(owner, owner.onMessage(generation));
   }
 
+  /**
+   * Send a JSON control frame (e.g. a new subscription for a changed viewer
+   * region) on the newest owned socket. Returns false when no socket is open
+   * or writable, so the caller can fall back to a reconnect.
+   * @param {Object} payload
+   * @returns {boolean}
+   */
+  function send(payload) {
+    let newestGeneration = -1;
+    let newestSocket = null;
+    for (const [generation, socket] of sockets) {
+      if (socket && generation > newestGeneration) {
+        newestGeneration = generation;
+        newestSocket = socket;
+      }
+    }
+    if (!newestSocket || typeof newestSocket.send !== 'function') return false;
+    if (typeof newestSocket.readyState === 'number' && newestSocket.readyState !== 1) return false;
+    try {
+      newestSocket.send(JSON.stringify(payload));
+      return true;
+    } catch (error) {
+      warn(`[AISStream] send failed: ${error?.message || error}`);
+      return false;
+    }
+  }
+
   /** Drive the machine once: re-declare the environment, then advance time. */
   function ensure(env) {
     if (!watchdog) setWatchdogOptions();
@@ -519,6 +546,7 @@ export function createAisStreamAdapter(options) {
     setWatchdogOptions,
     ensure,
     dispose,
+    send,
     snapshot: () => (watchdog ? watchdog.snapshot() : null),
     /** Diagnostics for tests. */
     debug: () => ({

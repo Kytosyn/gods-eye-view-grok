@@ -18,6 +18,7 @@ import {
   coverageExtentDegrees,
   keylessCoverageRegion,
   normalizeAisCoverage,
+  normalizeAisSources,
   VESSEL_COVERAGE_EXTENT,
   vesselCoverageNotice,
 } from './vesselCoverage.js';
@@ -117,7 +118,7 @@ let _aisSessionSequence = 0;
  * "just now · 0 vessels".
  */
 const AIS_STATUS_REASON = {
-  'missing-key': 'AISSTREAM_API_KEY not set',
+  'missing-key': 'OPENWATERS_API_TOKEN not set',
   unsupported: 'live feed unsupported',
   connecting: 'connecting to feed…',
   closed: 'feed disconnected',
@@ -163,7 +164,7 @@ function describeDegradedAisFeed(status, payload) {
   if (status === 'auth-failed') {
     // Actionable, not a countdown: retrying cannot fix a rejected credential,
     // so the chip asks the operator to do the one thing that can.
-    return 'API key rejected — check AISSTREAM_API_KEY';
+    return 'Open Waters token rejected — check OPENWATERS_API_TOKEN';
   }
   if (status === 'stale') {
     const silentSec = Math.round(Number(payload?.silentForMs) / 1000);
@@ -347,7 +348,7 @@ const aisLiveVesselsLayer = {
   id: 'ais-live-vessels',
   name: 'Live AIS Vessels',
   icon: '◭',
-  source: 'AISStream',
+  source: 'Live AIS',
   updateInterval: REFRESH_MS,
   statsRefreshInterval: 1000,
 
@@ -659,6 +660,7 @@ const aisLiveVesselsLayer = {
       coverage: state.coverage,
       camera: aisCameraView(),
       count: state.count,
+      sources: state.sources,
     });
     return {
       count: state.count,
@@ -670,13 +672,12 @@ const aisLiveVesselsLayer = {
       error: state.error,
       stale: state.stale,
       status: state.firstConnectPhase === 'unavailable' ? 'unavailable' : undefined,
-      // Honest provider label: the keyless feed is Digitraffic (Baltic Sea),
-      // not AISStream — the layer panel reads "LIVE · <source>".
+      // Honest provider label: one label per live source, e.g. "Open Waters AIS
+      // + Digitraffic Open AIS (Baltic Sea)" — never a mislabelled AISStream.
       source: state.sourceLabel || undefined,
-      // Honest coverage boundary: the keyless Digitraffic feed covers the
-      // Baltic Sea only. Plain strings only — the layer panel and
-      // layerFeedState() concatenate these, so an object would read
-      // "[object Object]".
+      // Which regions each live source covers (plain strings only — the layer
+      // panel and layerFeedState() concatenate these, so an object would read
+      // "[object Object]").
       coverageNote: coverageNotice ? coverageNotice.short : undefined,
       coverageNotice: coverageNotice ? coverageNotice.text : undefined,
       coverageOutOfExtent: coverageNotice ? coverageNotice.outOfCoverage : undefined,
@@ -711,11 +712,14 @@ const state = {
   rawRowCount: 0,
   acceptedRowCount: 0,
   /** Server-side feed provider label when it differs from the layer default
-   * (keyless deployments serve Digitraffic open AIS, not AISStream). */
+   * (e.g. "Open Waters AIS + Digitraffic Open AIS (Baltic Sea)"). */
   sourceLabel: null,
   /** Coverage boundary carried by /api/ais-live (keyless Digitraffic only),
    * normalized to `{ region, keyless, note }` or null. */
   coverage: null,
+  /** Per-source display records from the multi-source `/api/ais-live`
+   * `sources[]` array (label, region coverage, status, attribution). */
+  sources: [],
   /** Data-provider attribution string carried by /api/ais-live. */
   attribution: null,
   /** Scene entity outlining the keyless coverage extent, when shown. */
@@ -941,8 +945,9 @@ function applyAisFeedSnapshot(viewer, payload) {
     state.sourceLabel = payload.sourceLabel.trim();
   }
   state.coverage = normalizeAisCoverage(payload?.coverage);
+  state.sources = normalizeAisSources(payload?.sources);
   state.attribution = typeof payload?.attribution === 'string' && payload.attribution.trim()
-    ? payload.attribution.trim().slice(0, 200)
+    ? payload.attribution.trim().slice(0, 400)
     : null;
   syncCoverageOutline(viewer);
   state.nextAttemptAt = Number(payload?.nextAttemptAt) || null;
@@ -1061,6 +1066,13 @@ function liveApiUrl() {
   const base = import.meta.env?.VITE_AIS_LIVE_API_URL || DEFAULT_API_URL;
   const url = new URL(base, window.location.origin);
   url.searchParams.set('maxRows', String(renderRowLimit()));
+  // Send the viewer's region so the Open Waters subscription (and the Pelyr
+  // REST box) follows the camera instead of staying on the default region.
+  const view = aisCameraView();
+  if (view) {
+    url.searchParams.set('lat', view.lat.toFixed(2));
+    url.searchParams.set('lon', view.lon.toFixed(2));
+  }
   return url.toString();
 }
 
@@ -1850,7 +1862,7 @@ function registerSelectedContext(record) {
       id: `ais-${record.mmsi}`,
       layerId: 'ais-live-vessels',
       layerName: 'Live AIS Vessels',
-      source: 'AISStream',
+      source: 'Live AIS',
       label: displayVesselName(record),
       latitude: record.lat,
       longitude: record.lon,
@@ -2063,6 +2075,7 @@ function resetState() {
   state.acceptedRowCount = 0;
   state.sourceLabel = null;
   state.coverage = null;
+  state.sources = [];
   state.attribution = null;
   state.coverageOutline = null;
   state.sessionId = ++_aisSessionSequence;

@@ -1,13 +1,16 @@
 // @ts-nocheck
 /**
- * Honest coverage boundary for the keyless public AIS feed.
+ * Honest coverage notices for the live AIS vessel layer.
  *
- * The keyless deployment serves Fintraffic Digitraffic open AIS, which only
- * covers the Baltic Sea (`DIGITRAFFIC_COVERAGE` in `digitrafficAis.js`).
- * `/api/ais-live` carries that `coverage` object (region, keyless, note) on
- * every keyless payload; the vessel layer and the layer panel must state the
- * limit wherever the feed is the keyless one, and must not leave an empty
- * vessel layer silently reading as "no ships anywhere".
+ * Two shapes reach `vesselCoverageNotice`:
+ *
+ *  - Keyless deployment: `/api/ais-live` serves Fintraffic Digitraffic open AIS
+ *    alone, which only covers the Baltic Sea (`DIGITRAFFIC_COVERAGE`). The
+ *    payload carries `coverage` (region, keyless, note) and the layer/panel
+ *    must state the limit so an empty view never reads as "no ships anywhere".
+ *  - Multi-source deployment: the payload carries `sources[]` (Open Waters AIS
+ *    for the viewer's region, Digitraffic for the Baltic Sea, optional Pelyr);
+ *    the notice lists which regions each active source covers.
  *
  * Pure module (no Cesium, no DOM) so the bounds and the message rules can be
  * unit-tested without a viewer.
@@ -30,13 +33,77 @@ export const VESSEL_COVERAGE_EXTENT = Object.freeze({
 });
 
 /** Short, always-visible coverage note for the keyless feed. */
-export const KEYLESS_AIS_COVERAGE_NOTE = 'Baltic Sea only · global AIS needs AISSTREAM_API_KEY';
+export const KEYLESS_AIS_COVERAGE_NOTE = 'Baltic Sea only · Open Waters AIS needs OPENWATERS_API_TOKEN';
 
 /** Finite numeric coordinate or null (rejects null/undefined/''/NaN). */
 function finiteCoordinate(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Normalize the multi-source `/api/ais-live` `sources[]` array into plain
+ * display records (strings/numbers only, so nothing can stringify to
+ * `[object Object]` in the layer panel).
+ * @param {any} sources Raw payload sources.
+ * @returns {Array<{id: string, label: string, status: string, coverage: string,
+ *   attribution: string, region: {south: number, west: number, north: number, east: number}|null,
+ *   rowCount: number}>}
+ */
+export function normalizeAisSources(sources) {
+  if (!Array.isArray(sources)) return [];
+  const out = [];
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    const id = typeof source.id === 'string' ? source.id.trim().slice(0, 32) : '';
+    const label = typeof source.label === 'string' ? source.label.trim().slice(0, 80) : '';
+    if (!id || !label) continue;
+    const status = typeof source.status === 'string' ? source.status.trim().slice(0, 24) : '';
+    const coverage = typeof source.coverage === 'string' ? source.coverage.trim().slice(0, 160) : '';
+    const attribution = typeof source.attribution === 'string' ? source.attribution.trim().slice(0, 300) : '';
+    const region = source.region && typeof source.region === 'object'
+      && [source.region.south, source.region.west, source.region.north, source.region.east].every((value) => Number.isFinite(Number(value)))
+      ? {
+        south: Number(source.region.south),
+        west: Number(source.region.west),
+        north: Number(source.region.north),
+        east: Number(source.region.east),
+      }
+      : null;
+    out.push({
+      id,
+      label,
+      status,
+      coverage,
+      attribution,
+      region,
+      rowCount: Number.isFinite(Number(source.rowCount)) ? Number(source.rowCount) : 0,
+    });
+  }
+  return out;
+}
+
+/**
+ * Human list of which regions the live AIS sources cover, e.g.
+ * `Open Waters AIS — Singapore (1.00–1.60°N, 103.50–104.30°E); Digitraffic
+ * Open AIS (Baltic Sea)`. Sources that are disabled / unconfigured / have no
+ * coverage text are left out.
+ * @param {ReturnType<typeof normalizeAisSources>} sources
+ * @returns {string}
+ */
+export function aisSourceRegionSummary(sources) {
+  const parts = [];
+  for (const source of Array.isArray(sources) ? sources : []) {
+    if (!source?.coverage) continue;
+    if (['disabled', 'missing-key', 'missing-token'].includes(source.status)) continue;
+    const label = String(source.label || source.id || '').trim();
+    if (!label) continue;
+    const coverage = String(source.coverage).trim();
+    const redundant = coverage && label.toLowerCase().includes(coverage.toLowerCase());
+    parts.push(!coverage || redundant ? label : `${label} — ${coverage}`);
+  }
+  return parts.join('; ');
 }
 
 /**
@@ -116,7 +183,24 @@ export function classifyCoverageView(camera, extent = VESSEL_COVERAGE_EXTENT) {
  * @returns {{region: string, inExtent: 'inside'|'outside'|'unknown',
  *   outOfCoverage: boolean, short: string, text: string, note: string|null}|null}
  */
-export function vesselCoverageNotice({ coverage, camera = null, count = 0, extent } = {}) {
+export function vesselCoverageNotice({ coverage, camera = null, count = 0, extent, sources } = {}) {
+  const normalizedSources = normalizeAisSources(sources);
+  if (normalizedSources.length) {
+    const summary = aisSourceRegionSummary(normalizedSources);
+    if (!summary) return null;
+    const vesselCount = Number.isFinite(Number(count)) ? Number(count) : 0;
+    const outOfCoverage = vesselCount === 0;
+    return {
+      region: 'Multiple regions',
+      inExtent: 'unknown',
+      outOfCoverage,
+      short: summary,
+      text: outOfCoverage
+        ? `No vessels in this view — live AIS sources cover: ${summary}`
+        : summary,
+      note: null,
+    };
+  }
   const bounds = extent || VESSEL_COVERAGE_EXTENT;
   const region = keylessCoverageRegion(coverage, bounds);
   if (!region) return null;
@@ -124,11 +208,11 @@ export function vesselCoverageNotice({ coverage, camera = null, count = 0, exten
   const inExtent = classifyCoverageView(camera, bounds);
   const short = region === bounds.region
     ? KEYLESS_AIS_COVERAGE_NOTE
-    : `${region} only · global AIS needs AISSTREAM_API_KEY`;
+    : `${region} only · Open Waters AIS needs OPENWATERS_API_TOKEN`;
   const vesselCount = Number.isFinite(Number(count)) ? Number(count) : 0;
   const outOfCoverage = inExtent === 'outside' && vesselCount === 0;
   const text = outOfCoverage
-    ? `No vessels in this view — keyless public AIS covers the ${region} only. Set AISSTREAM_API_KEY for global AIS coverage.`
+    ? `No vessels in this view — keyless public AIS covers the ${region} only. Set OPENWATERS_API_TOKEN for Open Waters AIS coverage.`
     : short;
   return {
     region,

@@ -459,7 +459,7 @@ async function main() {
     const aisOk =
       ais.status === 200 &&
       aisRows > 0 &&
-      /digitraffic|aisstream/i.test(aisSourceLabel) &&
+      /digitraffic|openwaters|pelyr/i.test(aisSourceLabel) &&
       !/unavailable/i.test(aisSourceLabel);
     layers.vessels.api = {
       status: ais.status,
@@ -471,13 +471,13 @@ async function main() {
     addCheck("layer.vessels.api", aisOk, layers.vessels.api);
     // Honest coverage boundary: on a keyless run (/api/ais-live carries
     // coverage.keyless === true) the vessel row must state that the feed covers
-    // the Baltic Sea only and that global AIS needs AISSTREAM_API_KEY — a pan
+    // the Baltic Sea only and that wider coverage needs OPENWATERS_API_TOKEN — a pan
     // to the Gulf of Mexico / Red Sea / South China Sea cannot read as "no
-    // ships anywhere". A keyed AISStream run has no coverage limit: skip.
+    // ships anywhere". A keyed Open Waters run has no keyless coverage limit: skip.
     const aisCoverage = ais.json?.coverage && typeof ais.json.coverage === "object" ? ais.json.coverage : null;
     const aisKeyless = aisCoverage?.keyless === true;
     const vesselMeta = String(vessels.row?.meta || "");
-    const coverageShown = /Baltic Sea only/i.test(vesselMeta) && /AISSTREAM_API_KEY/i.test(vesselMeta);
+    const coverageShown = /Baltic Sea only/i.test(vesselMeta) && /OPENWATERS_API_TOKEN/i.test(vesselMeta);
     layers.vessels.coverage = {
       keyless: aisKeyless,
       coverageRegion: aisCoverage?.region ?? null,

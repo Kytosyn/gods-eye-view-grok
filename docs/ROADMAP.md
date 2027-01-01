@@ -84,7 +84,8 @@ Shipped in this stage (keyless-first, public data only):
   `locations.js::searchAndFlyTo` (view-biased), `annotationResolver.js::
   geocodePlace` and the voice geocode/reverse helpers in `gevActions.js` — all
   fall back to `/api/geocode` only when no Google key is configured. Added
-  `geocode-osm` + updated `aisstream` attribution entries in `dataCredits.js`.
+  `geocode-osm` + updated AIS attribution entries (`openwaters`, `digitraffic`,
+  `pelyr`) in `dataCredits.js`.
 - **Keyless vessel / tanker tracking** — `gev/src/data/digitrafficAis.js` +
   `/api/ais-live` now serves Fintraffic Digitraffic open AIS (Baltic Sea,
   CC BY 4.0, no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same
@@ -144,9 +145,10 @@ Acceptance checks:
   absent. Add a `/api/geocode` proxy over Nominatim (already used for regional
   brief) with Overpass/Photon fallback, used when no Google key is present.
 - **Vessel / tanker tracking (mandate item)** works on the public deployment:
-  either a keyless public AIS feed, or AISStream with an operator-provided key
-  and an honest "vessel feed not configured" state in the UI. Currently the
-  layer is entirely dark keyless (503 `missing-key`).
+  multi-source AIS — keyless Digitraffic (Baltic Sea, always on), Open Waters
+  AIS for the viewer's region when `OPENWATERS_API_TOKEN` is configured (free
+  personal plan, bounded to 400 sq deg), and Pelyr (opt-in via `PELYR_ENABLED=1`).
+  One failing source never takes the others down.
 - Active fires (NASA FIRMS) either keyed by operator or visibly marked
   unavailable keyless — no silent failure.
 - Product chrome is the product's own: no sandbox branding injector, no
@@ -466,7 +468,7 @@ update window, adsb.lol, Digitraffic AIS, Re:Earth, GBFS, CCTV, Launch Library
 | `/api/launches` | 60 | 180 | Launch Library 2 |
 | `/api/adsblol/mil` | 60 | 180 | adsb.lol `/v2/mil` |
 | `/api/adsbdb` | 60 | 180 | adsbdb.com callsign/aircraft lookups |
-| `/api/ais-live` | 60 | 180 | keyless Digitraffic AIS (or AISStream when keyed) |
+| `/api/ais-live` | 60 | 180 | multi-source AIS: Open Waters (viewer region) + Digitraffic (Baltic, keyless) + Pelyr (opt-in) |
 | `/api/terrain/heights` | 120 | 400 | Re:Earth point-height lookups |
 | `/api/gbfs` | 60 | 180 | allowlisted GBFS feeds |
 | `/api/cctv` | 60 | 180 | Caltrans / Austin / TfL camera sources + frames |
@@ -640,8 +642,9 @@ matches only this ROADMAP history note.
    geocode and voice reverse-geocode fall back to it when no Google key is set.
 4. ~~**Vessel / tanker tracking is dark keyless.**~~ **Fixed in Stage 1** —
    `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea) keyless
-   and keeps AISStream when `AISSTREAM_API_KEY` is set. Coverage is
-   Baltic-only keyless; global coverage still needs the AISStream key.
+   and now aggregates Open Waters AIS (viewer region, `OPENWATERS_API_TOKEN`)
+   and opt-in Pelyr on top of it. Keyless coverage stays Baltic-only; the Open
+   Waters free plan is a bounded region (≤400 sq deg, default Singapore).
 5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
    `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
    console error.

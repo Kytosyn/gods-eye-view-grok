@@ -29,6 +29,9 @@ const TEST_CACHE_DIR = path.join(os.tmpdir(), `gev-keyless-guard-${process.pid}-
 process.env.GEV_CACHE_DIR = TEST_CACHE_DIR;
 process.env.OPENSKY_AUTH_MODE = 'anon';
 delete process.env.AISSTREAM_API_KEY;
+delete process.env.OPENWATERS_API_TOKEN;
+delete process.env.PELYR_API_KEY;
+delete process.env.PELYR_ENABLED;
 delete process.env.OPENSKY_CLIENT_ID;
 delete process.env.OPENSKY_CLIENT_SECRET;
 delete process.env.OPENSKY_USERNAME;

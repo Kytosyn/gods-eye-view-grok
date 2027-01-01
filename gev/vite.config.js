@@ -93,8 +93,45 @@ import {
   normalizeDigitrafficAis,
   indexDigitrafficMetadata,
 } from './src/data/digitrafficAis.js';
-import { createAisStreamAdapter, isRecognizedAisEnvelope } from './src/data/aisStreamAdapter.js';
+import { createAisStreamAdapter } from './src/data/aisStreamAdapter.js';
 import { parseSilenceTimeoutEnv } from './src/data/aisWatchdog.js';
+import {
+  OPEN_WATERS_SOURCE_ID,
+  OPEN_WATERS_SOURCE_LABEL,
+  OPEN_WATERS_DEFAULT_REGION,
+  PELYR_SOURCE_ID,
+  DIGITRAFFIC_SOURCE_ID,
+  OPEN_WATERS_MAX_AREA_DEG2,
+  PELYR_MAX_REST_VESSELS,
+  PELYR_REST_MIN_INTERVAL_MS,
+  resolveViewerRegion,
+  regionsEqual,
+  regionContains,
+  regionKey,
+  clampRegion,
+  buildStreamSubscription,
+  buildMultiSourceAisPayload,
+} from './src/data/aisSources.js';
+import {
+  OPEN_WATERS_STREAM_URL,
+  OPEN_WATERS_TOKEN_ENV,
+  OPEN_WATERS_ATTRIBUTION,
+  OPEN_WATERS_SOURCE_CREDITS,
+  AIS_PROXY_USER_AGENT,
+  AIS_DEFAULT_MESSAGE_TYPES,
+  normalizeAisStreamEnvelope,
+} from './src/data/openWatersAis.js';
+import {
+  PELYR_TOKEN_ENV,
+  PELYR_SOURCE_LABEL,
+  PELYR_ATTRIBUTION,
+  PELYR_REQUIRED_SOURCE_CREDITS,
+  PELYR_DEFAULT_REGION,
+  pelyrStatus,
+  pelyrRestHeaders,
+  pelyrVesselsRequest,
+  normalizePelyrVesselsResponse,
+} from './src/data/pelyrAis.js';
 import { keylessHudSummaryResponse } from './src/hudSummaryResponse.js';
 import { parseEnv as parseDotenvText } from 'node:util';
 import { readEnvironmentSource as readPinokioEnvironmentSource } from './scripts/pinokio-environment.mjs';
@@ -1296,19 +1333,21 @@ const GBFS_ALLOWED_HOSTS = new Set([
 ]);
 
 // ---------------------------------------------------------------------------
-// AISStream live vessel cache state
+// Live AIS stream state (Open Waters AIS, AISStream-compatible WebSocket)
 // ---------------------------------------------------------------------------
-const AISSTREAM_URL = 'wss://stream.aisstream.io/v0/stream';
-const AISSTREAM_DEFAULT_BBOXES = [[[-90, -180], [90, 180]]];
-const AISSTREAM_DEFAULT_MESSAGE_TYPES = [
-  'PositionReport',
-  'StandardClassBPositionReport',
-  'ExtendedClassBPositionReport',
-  'ShipStaticData',
-  'StaticDataReport',
-];
+// Open Waters AIS replaced AISStream as the keyed stream source. The default
+// subscription is a bounded region (Singapore unless the viewer's region is
+// sent), never the whole world, and every subscription is clamped to 400 sq
+// deg / 20 degrees per side (free personal plan).
 const AISSTREAM_CACHE_MAX = 50000;
 const AISSTREAM_STALE_MS = 30 * 60 * 1000;
+/** Close an idle Open Waters stream so a warm serverless instance frees its slot. */
+const OPENWATERS_IDLE_MS = 120_000;
+/** Minimum gap between re-subscriptions when the viewer moves (connection reuse). */
+const OPENWATERS_RESUBSCRIBE_MIN_MS = 30_000;
+/** Pelyr REST snapshot cache (Free plan: 2 requests/minute → ≥30 s between calls). */
+const PELYR_REST_CACHE_MS = PELYR_REST_MIN_INTERVAL_MS;
+const PELYR_STALE_MS = 10 * 60_000;
 // Per-MMSI recent-path ring buffers (PRD WS-F F3). Float32 lat/lon (~1m
 // precision, fine for 25m thinning) + Uint32 epoch seconds ≈ 12B/sample;
 // 64 samples × 50k MMSIs worst case ≈ 38MB. Tracks exist only while the dev
@@ -1316,10 +1355,10 @@ const AISSTREAM_STALE_MS = 30 * 60 * 1000;
 const AIS_TRACK_SAMPLES = 64;
 const AIS_TRACK_MIN_GAP_SEC = 30;
 const AIS_TRACK_MIN_MOVE_M = 25;
-// Keyless public AIS fallback (Fintraffic Digitraffic, Baltic Sea) — served by
-// /api/ais-live when AISSTREAM_API_KEY is absent so the vessel/tanker layer is
-// never dark keyless. Fresh window is shorter than the client's 60 s poll; the
-// stale window covers a transient upstream outage.
+// Keyless public AIS source (Fintraffic Digitraffic, Baltic Sea) — always
+// served by /api/ais-live, alone when no keyed source is configured and
+// alongside Open Waters / Pelyr when they are. Fresh window is shorter than the
+// client's 60 s poll; the stale window covers a transient upstream outage.
 const DIGITRAFFIC_FRESH_MS = 20_000;
 const DIGITRAFFIC_STALE_MS = 10 * 60_000;
 const DIGITRAFFIC_META_TTL_MS = 6 * 60 * 60_000;
@@ -1330,6 +1369,18 @@ let _digitrafficSnapshot = null;
 let _digitrafficMeta = null;
 /** @type {Promise<{rows: Array<Object>, fetchedAt: number, newestPositionAt: string|null}>|null} */
 let _digitrafficInFlight = null;
+/** Region the single Open Waters upstream stream is currently subscribed to. */
+let _openWatersRegion = null;
+/** Epoch-ms of the last /api/ais-live request that needed the stream (idle teardown). */
+let _openWatersLastRequestAt = 0;
+/** Epoch-ms of the last region change pushed onto the open socket. */
+let _openWatersResubscribedAt = 0;
+/** @type {{key: string, region: Object, rows: Array<Object>, fetchedAt: number, truncated: boolean}|null} */
+let _pelyrCache = null;
+/** @type {{key: string, promise: Promise<Object>}|null} */
+let _pelyrInFlight = null;
+let _pelyrLastAttemptAt = 0;
+let _pelyrBackoffUntil = 0;
 // Watchdog budgets (policy lives in src/data/aisWatchdog.js). Silence is
 // REPORTED quickly and ACTED ON slowly: a dead feed must read as dead within
 // ~2 min, but recycling the socket is throttled so recovery can never become a
@@ -3103,6 +3154,32 @@ export function _resetOpenSkyProxyStateForTest() {
   _openskyAuthModeWarned = false;
   _adsbLolPointCache.clear();
   _adsbLolPointInFlight.clear();
+}
+
+/**
+ * Test hook: clear module-level live-AIS state (Open Waters stream cache and
+ * region, Digitraffic snapshot, Pelyr cache/rate window) so one HTTP test does
+ * not inherit another's data. Disposes any open Open Waters socket too.
+ */
+export function _resetAisLiveStateForTest() {
+  if (_aisAdapter) _aisAdapter.dispose();
+  _aisAdapter = null;
+  _aisWatchdogPolicy = null;
+  _aisNeedsRearm = false;
+  _openWatersRegion = null;
+  _openWatersLastRequestAt = 0;
+  _openWatersResubscribedAt = 0;
+  _aisStreamVessels.clear();
+  _aisStreamStatic.clear();
+  _aisStreamTracks.clear();
+  _aisStreamTrackPending.clear();
+  _digitrafficSnapshot = null;
+  _digitrafficMeta = null;
+  _digitrafficInFlight = null;
+  _pelyrCache = null;
+  _pelyrInFlight = null;
+  _pelyrLastAttemptAt = 0;
+  _pelyrBackoffUntil = 0;
 }
 
 /**
@@ -5149,16 +5226,328 @@ async function serveKeylessDigitrafficAis(incoming, res) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-source live AIS collectors (Open Waters + Digitraffic + Pelyr)
+// ---------------------------------------------------------------------------
+// One failing source must never take the others down: every collector catches
+// its own errors and reports a per-source status, and the payload builder
+// merges whatever rows the healthy sources returned.
+
+/** True when at least one keyed AIS source (Open Waters or Pelyr) is configured. */
+function hasKeyedAisSource() {
+  return Boolean(openWatersToken()) || pelyrStatus().enabled;
+}
+
+/** Attribution line for the Open Waters source (including its upstream credits). */
+function openWatersAttributionText() {
+  return `${OPEN_WATERS_ATTRIBUTION}; source credits: ${OPEN_WATERS_SOURCE_CREDITS.join('; ')}`;
+}
+
+/** Attribution line for the Pelyr source (including the required source credits). */
+function pelyrAttributionText() {
+  return `${PELYR_ATTRIBUTION}; source credits: ${PELYR_REQUIRED_SOURCE_CREDITS.join('; ')}`;
+}
+
 /**
- * Vite plugin: AISStream live vessel cache.
+ * Collect the Open Waters stream snapshot for a viewer request.
+ * Never throws — a failed source reports its own status.
+ * @returns {{entry: Object, rows: Array<Object>}}
+ */
+function collectOpenWatersSource(incoming) {
+  const attribution = openWatersAttributionText();
+  const base = {
+    id: OPEN_WATERS_SOURCE_ID,
+    label: OPEN_WATERS_SOURCE_LABEL,
+    attribution,
+    staleAfterMs: AISSTREAM_SILENCE_REPORT_MS,
+  };
+  if (!openWatersToken()) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'missing-key',
+        region: null,
+        coverage: 'not configured',
+        error: `${OPEN_WATERS_TOKEN_ENV} is not set`,
+        watchdog: 'armed',
+      },
+    };
+  }
+  try {
+    const region = configureOpenWatersSubscription(incoming);
+    ensureAisStreamConnection();
+    const feed = aisStreamStatusSnapshot();
+    const rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+    return {
+      rows,
+      entry: {
+        ...base,
+        status: feed.status === 'open' ? 'live' : feed.status,
+        region,
+        error: feed.error ?? null,
+        lastMessageAt: feed.lastMessageAt ?? null,
+        silentForMs: feed.silentForMs ?? null,
+        reconnectAttempt: feed.reconnectAttempt ?? 0,
+        nextAttemptAt: feed.nextAttemptAt ?? null,
+        watchdog: feed.watchdog || 'armed',
+      },
+    };
+  } catch (error) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        region: _openWatersRegion || OPEN_WATERS_DEFAULT_REGION,
+        error: error?.message || 'Open Waters AIS error',
+        watchdog: 'armed',
+      },
+    };
+  }
+}
+
+/** Digitraffic (keyless, Baltic Sea) as a multi-source collector. Never throws. */
+async function collectDigitrafficSource() {
+  const base = {
+    id: DIGITRAFFIC_SOURCE_ID,
+    label: DIGITRAFFIC_SOURCE_LABEL,
+    attribution: DIGITRAFFIC_ATTRIBUTION,
+    keyless: true,
+    region: null,
+    coverage: 'Baltic Sea',
+    staleAfterMs: DIGITRAFFIC_STALE_MS,
+    watchdog: 'keyless-poller',
+  };
+  const now = Date.now();
+  try {
+    const snapshot = await fetchDigitrafficSnapshot();
+    const fresh = now - snapshot.fetchedAt <= DIGITRAFFIC_FRESH_MS;
+    return {
+      rows: snapshot.rows,
+      entry: {
+        ...base,
+        status: fresh ? 'live' : 'stale',
+        error: fresh ? null : 'Digitraffic refresh failed — serving cached vessels',
+        lastMessageAt: snapshot.fetchedAt,
+        silentForMs: fresh ? 0 : Math.max(0, now - snapshot.fetchedAt),
+      },
+    };
+  } catch (error) {
+    const stale = _digitrafficSnapshot;
+    if (stale && now - stale.fetchedAt <= DIGITRAFFIC_STALE_MS) {
+      return {
+        rows: stale.rows,
+        entry: {
+          ...base,
+          status: 'stale',
+          error: 'Digitraffic AIS unavailable — serving cached vessels',
+          lastMessageAt: stale.fetchedAt,
+          silentForMs: Math.max(0, now - stale.fetchedAt),
+        },
+      };
+    }
+    console.warn('[AIS:digitraffic] multi-source fetch failed:', error?.message || error);
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        error: 'Digitraffic open AIS is temporarily unavailable',
+        lastMessageAt: null,
+        silentForMs: null,
+      },
+    };
+  }
+}
+
+/**
+ * Cached, rate-limited Pelyr REST snapshot for the viewer's region.
  *
- * AISStream does not support browser CORS and requires a private API key, so
- * the Vite server keeps one backend websocket open and exposes a same-origin
- * JSON snapshot to the Cesium layer.
+ * Free plan: 2 REST requests/minute and 1,000 vessels per response. The
+ * snapshot is cached for PELYR_REST_CACHE_MS (30 s) and an in-flight request is
+ * shared, so concurrent viewers hit the upstream at most once per 30 s — 2/min.
+ */
+async function fetchPelyrSnapshot(incoming) {
+  const region = resolveViewerRegion(incoming?.searchParams);
+  const key = regionKey(region);
+  const now = Date.now();
+  if (_pelyrCache && _pelyrCache.key === key && now - _pelyrCache.fetchedAt <= PELYR_REST_CACHE_MS) {
+    return { cache: _pelyrCache, region: _pelyrCache.region, fresh: true };
+  }
+  if (_pelyrInFlight && _pelyrInFlight.key === key) {
+    return _pelyrInFlight.promise;
+  }
+  if (now < _pelyrBackoffUntil) {
+    if (_pelyrCache && _pelyrCache.key === key) {
+      return { cache: _pelyrCache, region: _pelyrCache.region, fresh: false };
+    }
+    throw new Error('Pelyr is backing off after an upstream error');
+  }
+  if (now - _pelyrLastAttemptAt < PELYR_REST_MIN_INTERVAL_MS) {
+    if (_pelyrCache && _pelyrCache.key === key) {
+      return { cache: _pelyrCache, region: _pelyrCache.region, fresh: false };
+    }
+    throw new Error('Pelyr REST budget reached (2 requests/minute)');
+  }
+  const token = String(process.env[PELYR_TOKEN_ENV] || '').trim();
+  const { url, region: bounded } = pelyrVesselsRequest(region, { max: PELYR_MAX_REST_VESSELS });
+  const request = (async () => {
+    _pelyrLastAttemptAt = Date.now();
+    try {
+      const response = await fetch(url, {
+        headers: pelyrRestHeaders(token),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!response.ok) {
+        _pelyrBackoffUntil = Date.now() + 60_000;
+        throw new Error(`Pelyr API HTTP ${response.status}`);
+      }
+      const payload = await response.json();
+      const normalized = normalizePelyrVesselsResponse(payload, { maxRows: PELYR_MAX_REST_VESSELS });
+      _pelyrCache = {
+        key,
+        region: bounded,
+        rows: normalized.rows,
+        fetchedAt: Date.now(),
+        truncated: normalized.truncated,
+      };
+      return { cache: _pelyrCache, region: bounded, fresh: true };
+    } finally {
+      _pelyrInFlight = null;
+    }
+  })();
+  _pelyrInFlight = { key, promise: request };
+  return request;
+}
+
+/**
+ * Collect the optional Pelyr source. Disabled unless PELYR_ENABLED=1 AND
+ * PELYR_API_KEY is set; skipped cleanly when the key is absent. Never throws.
+ */
+async function collectPelyrSource(incoming) {
+  const status = pelyrStatus();
+  const base = {
+    id: PELYR_SOURCE_ID,
+    label: PELYR_SOURCE_LABEL,
+    attribution: pelyrAttributionText(),
+    staleAfterMs: PELYR_STALE_MS,
+    watchdog: 'pelyr-rest',
+  };
+  if (!status.enabled) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'disabled',
+        region: null,
+        coverage: 'disabled',
+        error: status.hasKey
+          ? 'Pelyr is disabled by flag (PELYR_ENABLED is not 1) until licensing is confirmed'
+          : `${PELYR_TOKEN_ENV} is not set`,
+      },
+    };
+  }
+  try {
+    const result = await fetchPelyrSnapshot(incoming);
+    const cache = result.cache;
+    const fresh = result.fresh === true;
+    return {
+      rows: cache.rows,
+      entry: {
+        ...base,
+        status: fresh ? 'live' : 'stale',
+        region: cache.region,
+        error: fresh ? null : 'Pelyr snapshot cached — rate limited to 2 requests/minute',
+        lastMessageAt: cache.fetchedAt,
+        silentForMs: fresh ? 0 : Math.max(0, Date.now() - cache.fetchedAt),
+      },
+    };
+  } catch (error) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        region: PELYR_DEFAULT_REGION,
+        error: error?.message || 'Pelyr AIS unavailable',
+      },
+    };
+  }
+}
+
+/** Track-history sub-route in multi-source mode (Open Waters accumulated samples). */
+function serveAisTrack(incoming, res) {
+  const mmsi = String(incoming.searchParams.get('mmsi') || '').trim();
+  res.statusCode = /^\d{5,10}$/.test(mmsi) ? 200 : 400;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (res.statusCode !== 200) {
+    res.end(JSON.stringify({ error: 'mmsi query param required', samples: [] }));
+    return;
+  }
+  res.end(JSON.stringify({
+    mmsi,
+    samples: openWatersToken() ? readAisTrack(mmsi) : [],
+    source: `${OPEN_WATERS_SOURCE_LABEL} (accumulated since server start)`,
+    sourceLabel: OPEN_WATERS_SOURCE_LABEL,
+    retainedSec: Math.floor(AISSTREAM_STALE_MS / 1000),
+  }));
+}
+
+/**
+ * Multi-source `/api/ais-live` response: Open Waters (viewer region) +
+ * Digitraffic (Baltic Sea, always) + Pelyr (only when explicitly enabled),
+ * merged and de-duplicated by MMSI with per-source status/regions/credits.
+ */
+async function serveMultiSourceAis(incoming, res) {
+  const send = (statusCode, body) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(body));
+  };
+  const maxRows = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
+  const openWaters = collectOpenWatersSource(incoming);
+  const digitraffic = await collectDigitrafficSource();
+  const collected = [
+    { ...openWaters.entry, rows: openWaters.rows },
+    { ...digitraffic.entry, rows: digitraffic.rows },
+  ];
+  const pelyr = pelyrStatus();
+  if (pelyr.enabled || pelyr.hasKey || pelyr.optedIn) {
+    const pelyrResult = await collectPelyrSource(incoming);
+    collected.push({ ...pelyrResult.entry, rows: pelyrResult.rows });
+  }
+  const payload = buildMultiSourceAisPayload({ sources: collected, maxRows, now: Date.now() });
+  const statusCode = payload.status === 'down' && payload.rows.length === 0 ? 503 : 200;
+  send(statusCode, {
+    ...payload,
+    error: payload.error,
+    // Honest-failure metadata at the aggregate level (per-source detail above).
+    silentForMs: payload.silentForMs,
+    reconnectAttempt: payload.reconnectAttempt,
+    nextAttemptAt: payload.nextAttemptAt,
+    staleAfterMs: payload.staleAfterMs,
+    watchdog: payload.watchdog,
+  });
+}
+
+/**
+ * Vite plugin: multi-source live vessel cache.
  *
- * Keyless fallback: when AISSTREAM_API_KEY is unset, the same endpoint serves
- * the public Fintraffic Digitraffic open AIS feed (Baltic Sea, no key, no
- * sign-up) with an honest coverage note instead of a 503.
+ * Upstreams do not support browser CORS (and keyed ones require a credential),
+ * so the Vite/Nitro server holds the upstream connections and exposes one
+ * same-origin JSON snapshot to the Cesium layer:
+ *   - Open Waters AIS (wss://ais.openwaters.io/v0/stream, OPENWATERS_API_TOKEN)
+ *     — one shared connection, bounded region (default Singapore, follows the
+ *     viewer), clamped to the free plan's 400 sq deg.
+ *   - Fintraffic Digitraffic open AIS (Baltic Sea, keyless, always on).
+ *   - Pelyr (REST, PELYR_API_KEY + PELYR_ENABLED=1) — disabled by default
+ *     until Pelyr confirms map-display use.
+ *
+ * Keyless deployments (no OPENWATERS_API_TOKEN, Pelyr off) serve Digitraffic
+ * alone with the existing honest coverage note.
  */
 function aisLiveProxy() {
   function install(middlewares) {
@@ -5167,58 +5556,19 @@ function aisLiveProxy() {
       if (!guardKeylessProxy('/api/ais-live', req, res, rateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
-        // Keyless deployments serve the public Digitraffic AIS feed.
-        if (!process.env.AISSTREAM_API_KEY) {
+        // Keyless deployments serve the public Digitraffic AIS feed alone.
+        if (!hasKeyedAisSource()) {
           await serveKeylessDigitrafficAis(incoming, res);
           return;
         }
-        ensureAisStreamConnection();
-
         // Track sub-route MUST be handled before the rows snapshot — this
         // mount prefix-matches every subpath, so without this branch
         // /api/ais-live/track would be silently answered with vessel rows.
         if (incoming.pathname === '/track' || incoming.pathname.startsWith('/track/')) {
-          const mmsi = String(incoming.searchParams.get('mmsi') || '').trim();
-          res.statusCode = /^\d{5,10}$/.test(mmsi) ? 200 : 400;
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-store');
-          if (res.statusCode !== 200) {
-            res.end(JSON.stringify({ error: 'mmsi query param required', samples: [] }));
-            return;
-          }
-          res.end(JSON.stringify({
-            mmsi,
-            samples: readAisTrack(mmsi),
-            source: 'AISStream (accumulated since server start)',
-            retainedSec: Math.floor(AISSTREAM_STALE_MS / 1000),
-          }));
+          serveAisTrack(incoming, res);
           return;
         }
-
-        const maxRows = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
-        const rows = aisStreamRows(maxRows);
-
-        const feed = aisStreamStatusSnapshot();
-
-        res.statusCode = process.env.AISSTREAM_API_KEY ? 200 : 503;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.end(JSON.stringify({
-          rows,
-          source: 'AISStream',
-          status: feed.status,
-          error: feed.error,
-          refreshing: feed.status !== 'live',
-          newestPositionAt: newestAisPositionAt(rows),
-          lastMessageAt: feed.lastMessageAt,
-          // Honest-failure metadata: how long the feed has been quiet, which
-          // recovery attempt we are on, and when the next one lands.
-          silentForMs: feed.silentForMs,
-          reconnectAttempt: feed.reconnectAttempt,
-          nextAttemptAt: feed.nextAttemptAt,
-          staleAfterMs: feed.staleAfterMs,
-          watchdog: feed.watchdog,
-        }));
+        await serveMultiSourceAis(incoming, res);
       } catch (error) {
         res.statusCode = 502;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -6640,30 +6990,27 @@ function aisWebSocketImpl() {
  * .env into process.env — the reverted watchdog read these at import time and
  * silently ignored every .env value, including its own kill switch.
  *
- * A custom subscription (one harbor, one message type) can be legitimately
- * silent for minutes, so the silence watch only self-arms for the default
- * worldwide subscription. An operator with a narrow filter opts back in by
- * setting AISSTREAM_SILENCE_TIMEOUT_MS to a value sized for that filter; 0 is
- * an explicit kill switch.
+ * Open Waters' subscription is a bounded region by design (a viewer's region or
+ * the Singapore default), so a quiet socket can be legitimate. The silence
+ * watch therefore stays off unless an operator opts in with
+ * OPENWATERS_SILENCE_TIMEOUT_MS / AISSTREAM_SILENCE_TIMEOUT_MS sized for the
+ * region; 0 is an explicit kill switch.
  */
 function aisWatchdogPolicy() {
   if (_aisWatchdogPolicy) return _aisWatchdogPolicy;
-  const customSubscription = Boolean(
-    process.env.AISSTREAM_BOUNDING_BOXES || process.env.AISSTREAM_MESSAGE_TYPES,
-  );
   const override = parseSilenceTimeoutEnv(
-    process.env.AISSTREAM_SILENCE_TIMEOUT_MS,
+    process.env.OPENWATERS_SILENCE_TIMEOUT_MS || process.env.AISSTREAM_SILENCE_TIMEOUT_MS,
     (message) => console.warn(message),
   );
   const reportMs = override.kind === 'timeout' ? override.value : AISSTREAM_SILENCE_REPORT_MS;
   _aisWatchdogPolicy = {
-    silenceWatch: override.kind === 'off' ? false : (override.kind === 'timeout' || !customSubscription),
+    silenceWatch: override.kind === 'timeout',
     reportMs,
     recycleMs: Math.round(reportMs * AISSTREAM_RECYCLE_RATIO),
     // Overridable so the watchdog can be exercised end-to-end against a local
-    // stand-in upstream without opening a connection to AISStream (which
-    // allows only one per key).
-    url: process.env.AISSTREAM_URL || AISSTREAM_URL,
+    // stand-in upstream without opening a connection to Open Waters (whose
+    // free plan allows only two streams per account).
+    url: process.env.OPENWATERS_URL || OPEN_WATERS_STREAM_URL,
   };
   return _aisWatchdogPolicy;
 }
@@ -6674,6 +7021,8 @@ function aisWatchdogPolicy() {
  *
  * Never rebuilt: it owns the socket-generation namespace, and a restarted
  * namespace would let a pre-disposal handler act on its successor's socket.
+ * The socket constructor sends the identifying User-Agent header the Open
+ * Waters free plan expects.
  */
 function aisAdapter() {
   if (_aisAdapter) return _aisAdapter;
@@ -6681,7 +7030,9 @@ function aisAdapter() {
     createSocket: (url) => {
       const WebSocketCtor = aisWebSocketImpl();
       if (!WebSocketCtor) throw new Error('ws transport unavailable');
-      return new WebSocketCtor(url);
+      return new WebSocketCtor(url, {
+        headers: { 'User-Agent': AIS_PROXY_USER_AGENT },
+      });
     },
     resolveUrl: () => aisWatchdogPolicy().url,
     buildSubscription: aisStreamSubscription,
@@ -6705,20 +7056,136 @@ function aisWatchdogBudgets() {
 }
 
 /**
+ * Open Waters token (OPENWATERS_API_TOKEN) — never logged, only fingerprinted.
+ * @returns {string}
+ */
+function openWatersToken() {
+  return String(process.env[OPEN_WATERS_TOKEN_ENV] || '').trim();
+}
+
+/**
  * Fingerprint the credential so a key change can clear the terminal
  * auth-failed state. Only a truncated digest is kept — never the key.
  */
 function aisKeyFingerprint() {
-  const key = process.env.AISSTREAM_API_KEY;
+  const key = openWatersToken();
   if (!key) return null;
-  return createHash('sha256').update(String(key)).digest('hex').slice(0, 12);
+  return createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
+
+/** Message types subscribed on the Open Waters socket (operator override allowed). */
+function openWatersMessageTypes() {
+  // OPENWATERS_MESSAGE_TYPES wins; the existing AISSTREAM_MESSAGE_TYPES name
+  // stays supported so an operator's current override keeps working.
+  const raw = process.env.OPENWATERS_MESSAGE_TYPES || process.env.AISSTREAM_MESSAGE_TYPES;
+  if (!raw) return [...AIS_DEFAULT_MESSAGE_TYPES];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length) return parsed.map(String);
+  } catch { /* not JSON → CSV below */ }
+  const csv = raw.split(',').map((entry) => entry.trim()).filter(Boolean);
+  return csv.length ? csv : [...AIS_DEFAULT_MESSAGE_TYPES];
+}
+
+/**
+ * Operator-supplied bounding box override. Only honoured when it fits the Open
+ * Waters free-plan limit (≤400 sq deg, ≤20° per side); an over-limit box (e.g.
+ * the old worldwide default) is ignored in favour of the bounded Singapore
+ * default rather than silently clamped to an arbitrary ocean corner.
+ */
+function openWatersEnvRegion() {
+  const raw = process.env.OPENWATERS_BOUNDING_BOXES || process.env.AISSTREAM_BOUNDING_BOXES;
+  if (!raw) return null;
+  let boxes;
+  try {
+    boxes = JSON.parse(raw);
+  } catch {
+    console.warn('[AIS:openwaters] OPENWATERS_BOUNDING_BOXES is not valid JSON; using the default region');
+    return null;
+  }
+  const first = Array.isArray(boxes) ? boxes[0] : null;
+  const south = Number(first?.[0]?.[0]);
+  const west = Number(first?.[0]?.[1]);
+  const north = Number(first?.[1]?.[0]);
+  const east = Number(first?.[1]?.[1]);
+  if (![south, west, north, east].every(Number.isFinite)) return null;
+  const latSpan = Math.abs(north - south);
+  const lonSpan = Math.abs(east - west);
+  if (latSpan > 20 || lonSpan > 20 || latSpan * lonSpan > OPEN_WATERS_MAX_AREA_DEG2) {
+    console.warn('[AIS:openwaters] OPENWATERS_BOUNDING_BOXES exceeds the 400 sq deg free-plan limit; using the default region');
+    return null;
+  }
+  return clampRegion({ label: 'Operator region', south, west, north, east });
+}
+
+/**
+ * Region for this viewer request: the viewer's lat/lon (bounded box centred on
+ * the camera) or explicit bbox wins, then a valid operator override, then the
+ * bounded Singapore default. Always clamped to the free-plan limit.
+ */
+function resolveOpenWatersSubscriptionRegion(incoming) {
+  const params = incoming?.searchParams;
+  const hasViewerRegion = Boolean(params && (params.get('lat') || params.get('lon') || params.get('bbox')));
+  if (hasViewerRegion) return resolveViewerRegion(params);
+  return openWatersEnvRegion() || resolveViewerRegion(null);
+}
+
+/** Drop accumulated vessels/tracks when the subscription region changes. */
+function clearOpenWatersCache() {
+  _aisStreamVessels.clear();
+  _aisStreamStatic.clear();
+  _aisStreamTracks.clear();
+  _aisStreamTrackPending.clear();
+}
+
+/**
+ * Point the single upstream Open Waters connection at the viewer's region.
+ *
+ * One connection is shared by every viewer: a request whose region lies inside
+ * the current subscription is served as-is; a request outside it sends a new
+ * subscription frame on the SAME socket (Open Waters is AISStream-compatible
+ * and a subscription frame replaces the previous one), throttled so camera
+ * movement cannot hammer the upstream. A viewer change never opens a second
+ * stream — the free plan allows 2 streams per account and we hold 1 for Open
+ * Waters (+ at most 1 for Pelyr's stream, currently unused: REST only).
+ */
+function configureOpenWatersSubscription(incoming) {
+  const now = Date.now();
+  _openWatersLastRequestAt = now;
+  const requested = resolveOpenWatersSubscriptionRegion(incoming);
+  if (!_openWatersRegion) {
+    _openWatersRegion = requested;
+    return _openWatersRegion;
+  }
+  if (regionsEqual(_openWatersRegion, requested) || regionContains(_openWatersRegion, requested)) {
+    return _openWatersRegion;
+  }
+  if (now - _openWatersResubscribedAt < OPENWATERS_RESUBSCRIBE_MIN_MS) {
+    return _openWatersRegion;
+  }
+  _openWatersRegion = requested;
+  _openWatersResubscribedAt = now;
+  if (_aisAdapter && typeof _aisAdapter.send === 'function') {
+    _aisAdapter.send(aisStreamSubscriptionFor(requested));
+  }
+  clearOpenWatersCache();
+  return requested;
+}
+
+/** Close the idle Open Waters socket so warm instances don't hold stream slots. */
+function teardownIdleOpenWaters() {
+  if (!_aisAdapter) return;
+  _aisAdapter.dispose();
 }
 
 /**
  * Drive the watchdog once. Called on every /api/ais-live request and on the
  * background interval, so recovery does not depend on browser traffic.
+ * The background interval never opens the stream for an idle instance: it only
+ * keeps an active subscription alive and tears it down after OPENWATERS_IDLE_MS.
  */
 function ensureAisStreamConnection() {
+  if (!openWatersToken() || !_openWatersRegion) return;
   const adapter = aisAdapter();
   if (_aisNeedsRearm) {
     // Post-dispose re-arm, now that the restarted server's .env is loaded. The
@@ -6728,7 +7195,7 @@ function ensureAisStreamConnection() {
   }
   const policy = aisWatchdogPolicy();
   adapter.ensure({
-    hasKey: Boolean(process.env.AISSTREAM_API_KEY),
+    hasKey: Boolean(openWatersToken()),
     hasTransport: Boolean(aisWebSocketImpl()),
     silenceWatch: policy.silenceWatch,
     keyFingerprint: aisKeyFingerprint(),
@@ -6739,8 +7206,8 @@ function aisStreamStatusSnapshot() {
   const snapshot = _aisAdapter ? _aisAdapter.snapshot() : null;
   if (snapshot) return snapshot;
   return {
-    status: process.env.AISSTREAM_API_KEY ? 'idle' : 'missing-key',
-    error: process.env.AISSTREAM_API_KEY ? null : 'AISSTREAM_API_KEY is not set',
+    status: openWatersToken() ? 'idle' : 'missing-key',
+    error: openWatersToken() ? null : `${OPEN_WATERS_TOKEN_ENV} is not set`,
     lastMessageAt: null,
     silentForMs: null,
     reconnectAttempt: 0,
@@ -6758,9 +7225,15 @@ function startAisStreamWatchdogTick() {
   if (_aisStreamTickTimer) return;
   _aisStreamTickTimer = setInterval(() => {
     try {
+      const now = Date.now();
+      if (!openWatersToken() || !_openWatersRegion) return;
+      if (now - _openWatersLastRequestAt > OPENWATERS_IDLE_MS) {
+        teardownIdleOpenWaters();
+        return;
+      }
       ensureAisStreamConnection();
     } catch (error) {
-      console.warn('[AISStream] watchdog tick failed', error?.message || '');
+      console.warn('[AIS:openwaters] watchdog tick failed', error?.message || '');
     }
   }, AISSTREAM_TICK_MS);
   _aisStreamTickTimer.unref?.();
@@ -6784,6 +7257,9 @@ function disposeAisStream() {
     _aisStreamTickTimer = null;
   }
   if (_aisAdapter) _aisAdapter.dispose();
+  _openWatersRegion = null;
+  _openWatersLastRequestAt = 0;
+  _openWatersResubscribedAt = 0;
   // Drop the cached policy and re-arm LAZILY. Re-deriving budgets here would
   // read process.env before the restarted server's loadEnv() has repopulated
   // it, caching the outgoing configuration; the next ensure() runs after that.
@@ -6791,12 +7267,21 @@ function disposeAisStream() {
   _aisNeedsRearm = true;
 }
 
+/**
+ * Subscription frame for a region: Open Waters AIS token as APIKey, one
+ * clamped bounding box (free plan: ≤400 sq deg / 20° per side), default AIS
+ * message types.
+ */
+function aisStreamSubscriptionFor(region) {
+  return buildStreamSubscription({
+    token: openWatersToken(),
+    region: region || _openWatersRegion || OPEN_WATERS_DEFAULT_REGION,
+    messageTypes: openWatersMessageTypes(),
+  });
+}
+
 function aisStreamSubscription() {
-  return {
-    APIKey: process.env.AISSTREAM_API_KEY,
-    BoundingBoxes: parseJsonEnv('AISSTREAM_BOUNDING_BOXES', AISSTREAM_DEFAULT_BBOXES),
-    FilterMessageTypes: parseCsvOrJsonEnv('AISSTREAM_MESSAGE_TYPES', AISSTREAM_DEFAULT_MESSAGE_TYPES),
-  };
+  return aisStreamSubscriptionFor(_openWatersRegion);
 }
 
 /**
@@ -6811,65 +7296,36 @@ function aisStreamSubscription() {
  * @returns {boolean} True when an AIS record was recognised.
  */
 function ingestAisStreamEnvelope(envelope) {
-  // Single shared recognition rule (also used by the adapter's tests), so the
-  // liveness predicate that ships is the one under test. An envelope carrying
-  // only an MMSI is not proof the feed works.
-  if (!isRecognizedAisEnvelope(envelope)) return false;
-
-  const messageType = envelope?.MessageType;
-  const message = envelope?.Message?.[messageType] || {};
-  const metadata = envelope?.MetaData || envelope?.Metadata || {};
-  const mmsi = stringValue(metadata.MMSI ?? message.UserID ?? message.UserId ?? message.Mmsi);
+  // Single shared recognition + normalization rule lives in openWatersAis.js so
+  // the shipped predicate is unit-tested against real-shaped frames.
+  const mmsiHint = stringValue(
+    (envelope?.MetaData || envelope?.Metadata)?.MMSI
+      ?? envelope?.Message?.[envelope?.MessageType]?.UserID,
+  );
+  const previousStatic = mmsiHint ? _aisStreamStatic.get(mmsiHint) || null : null;
+  const result = normalizeAisStreamEnvelope(envelope, { previousStatic, nowMs: Date.now() });
+  if (!result.recognized) return false;
+  const mmsi = result.mmsi;
   if (!mmsi) return false;
 
-  if (messageType === 'ShipStaticData' || messageType === 'StaticDataReport') {
-    const staticData = {
-      name: vesselNameFromAis(metadata, message, _aisStreamStatic.get(mmsi)),
-      type: vesselTypeFromAis(message, _aisStreamStatic.get(mmsi)),
-      destination: stringValue(message.Destination),
-      imo: stringValue(message.ImoNumber ?? message.IMO),
-    };
-    _aisStreamStatic.set(mmsi, staticData);
-    mergeAisStaticIntoLiveVessel(mmsi, staticData);
+  if (result.staticData) {
+    _aisStreamStatic.set(mmsi, result.staticData);
+    mergeAisStaticIntoLiveVessel(mmsi, result.staticData);
   }
 
-  const lat = numberValue(metadata.latitude ?? metadata.Latitude ?? message.Latitude);
-  const lon = numberValue(metadata.longitude ?? metadata.Longitude ?? message.Longitude);
   // A positionless but well-formed record (static data) is still the feed
   // delivering AIS traffic, so it counts as liveness.
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
+  if (!result.row) return true;
 
-  const staticData = _aisStreamStatic.get(mmsi) || {};
   _aisStreamVessels.set(mmsi, {
-    lat,
-    lon,
-    name: vesselNameFromAis(metadata, message, staticData) || `MMSI ${mmsi}`,
-    mmsi,
-    imo: stringValue(message.ImoNumber ?? message.IMO ?? staticData.imo),
-    type: vesselTypeFromAis(message, staticData),
-    destination: stringValue(message.Destination ?? staticData.destination),
-    speed: numberValue(message.Sog ?? message.SOG),
-    course: numberValue(message.Cog ?? message.COG),
-    heading: normalizedHeading(message.TrueHeading ?? message.Heading),
-    last_position_UTC: normalizeAisTimestamp(metadata.time_utc ?? metadata.TimeUtc),
-    // Use the AIS message's own report time, not server ingest wall-clock —
-    // trail spacing and dead reckoning depend on true fix epochs.
-    last_position_epoch: aisEpochSeconds(metadata.time_utc ?? metadata.TimeUtc),
+    ...result.row,
     _updatedAt: Date.now(),
   });
 
-  appendAisTrackSample(mmsi, lat, lon, aisEpochSeconds(metadata.time_utc ?? metadata.TimeUtc));
+  appendAisTrackSample(mmsi, result.row.lat, result.row.lon, result.row.last_position_epoch);
 
   pruneAisStreamCache();
   return true;
-}
-
-/**
- * Parses an AISStream UTC timestamp into epoch seconds (fallback: now).
- */
-function aisEpochSeconds(value) {
-  const ms = Date.parse(normalizeAisTimestamp(value));
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
 }
 
 /**
@@ -6950,26 +7406,7 @@ function mergeAisStaticIntoLiveVessel(mmsi, staticData) {
   if (staticData.imo && !existing.imo) existing.imo = staticData.imo;
 }
 
-function vesselNameFromAis(metadata, message, staticData = {}) {
-  return stringValue(
-    metadata.ShipName
-      ?? message.Name
-      ?? message.ShipName
-      ?? message.ReportA?.Name
-      ?? staticData.name
-  );
-}
-
-function vesselTypeFromAis(message, staticData = {}) {
-  return stringValue(
-    message.Type
-      ?? message.ShipType
-      ?? message.ReportB?.ShipType
-      ?? staticData.type
-  );
-}
-
-function aisStreamRows(maxRows) {
+function aisStreamRows(maxRows = AISSTREAM_CACHE_MAX) {
   const cutoff = Date.now() - AISSTREAM_STALE_MS;
   const rows = [];
   for (const row of _aisStreamVessels.values()) {
@@ -7714,52 +8151,11 @@ function weatherEffectsProxy() {
   };
 }
 
-function parseJsonEnv(key, fallback) {
-  const value = process.env[key];
-  if (!value) return fallback;
-  try {
-    return JSON.parse(value);
-  } catch {
-    console.warn(`[AISStream] Invalid ${key}; using default.`);
-    return fallback;
-  }
-}
-
-function parseCsvOrJsonEnv(key, fallback) {
-  const value = process.env[key];
-  if (!value) return fallback;
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return value.split(',').map((entry) => entry.trim()).filter(Boolean);
-  }
-}
-
 // clampInt now lives in src/data/proxyHttp.js.
 
 function stringValue(value) {
   if (value === undefined || value === null) return '';
   return String(value).trim();
-}
-
-function numberValue(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
-function normalizedHeading(value) {
-  const heading = numberValue(value);
-  return heading !== null && heading >= 0 && heading <= 360 ? heading : null;
-}
-
-function normalizeAisTimestamp(value) {
-  const text = stringValue(value);
-  if (!text) return new Date().toISOString();
-  const normalized = text.replace(' +0000 UTC', 'Z').replace(' UTC', 'Z');
-  const date = new Date(normalized);
-  return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
 /**
