@@ -48,7 +48,8 @@ export const DATA_CREDITS = [
     html:
       'Live vessels (AIS): ' +
       '<a href="https://aisstream.io" target="_blank" rel="noopener">AISStream.io</a> ' +
-      'when an operator key is configured; keyless Baltic Sea coverage: ' +
+      '(global coverage) when an operator key is configured; keyless coverage is ' +
+      'limited to the Baltic Sea: ' +
       '<a href="https://www.digitraffic.fi/en/ais/" target="_blank" rel="noopener">Fintraffic Digitraffic</a> ' +
       '(open AIS data, CC BY 4.0)',
   },
