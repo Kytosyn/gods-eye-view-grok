@@ -9,7 +9,11 @@ open-source-intelligence globe with open community, open search across public
 web information, satellite view, public aircraft tracking, and tanker/ship
 tracking. Public data sources only. Repo: `Kytosyn/gods-eye-view-grok` (public).
 
-Upstream: God's Eye View by Bilawal Sidhu, MIT (`gev/LICENSE`).
+Upstream: God's Eye View by Bilawal Sidhu, MIT. The root `LICENSE` (mirrored in
+`gev/LICENSE`) keeps the upstream copyright line and adds the Kytosyn
+Technologies rebuild attribution (`Portions Copyright (c) 2027 Kytosyn
+Technologies`); it also carries the third-party data/asset note (TeleGeography
+CC BY-NC-SA, OSM ODbL, FIRMS CC0, 3D models).
 
 ## What the repo is today
 

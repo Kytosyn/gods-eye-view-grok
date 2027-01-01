@@ -15,6 +15,9 @@ export const APP_ICON_180 = "/icon-180.png";
 export const APP_ICON_512 = "/icon-512.png";
 export const MANIFEST_PATH = "/manifest.webmanifest";
 export const OG_SITE_REL_PATH = "src/lib/og/site.json";
+/** Open Graph `og:type` values this app may emit; anything else falls back here. */
+export const OG_DEFAULT_TYPE = "website";
+const OG_VALID_TYPES = new Set(["website", "article"]);
 
 const SHARE_META_KEYS = new Set([
   "og:title",
@@ -82,6 +85,56 @@ export function publicAppHost(hostHeader) {
  */
 export function resolvePublicHost(hostHeader) {
   return publicAppHost(process.env?.VITE_PUBLIC_HOSTNAME) || publicAppHost(hostHeader);
+}
+
+/**
+ * Canonical public URL of the site from `src/lib/og/site.json` (`"url"`).
+ * `""` when unset or not an absolute http(s) URL. Unlike `publicAppHost` this
+ * deliberately allows a `*.vercel.app` host: the canonical URL IS the
+ * production deployment, so link unfurls (og:url / og:image) stay correct
+ * even though the request Host header is a Vercel system domain.
+ */
+export function canonicalSiteUrl(site = {}) {
+  const raw = String(site?.url ?? "").trim();
+  if (!raw) return "";
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+  if (!parsed.hostname || !parsed.hostname.includes(".")) return "";
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(parsed.hostname)) return "";
+  return `${parsed.origin}${parsed.pathname || "/"}`;
+}
+
+/** `https://host[:port]` origin of `canonicalSiteUrl(site)`, or "". */
+export function canonicalOgOrigin(site = {}) {
+  const canonical = canonicalSiteUrl(site);
+  if (!canonical) return "";
+  try {
+    return new URL(canonical).origin;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Inline `og:type` must be a real Open Graph type — `x:game` (a legacy
+ * game-card value) is not one and link scrapers mis-handle it. Unknown types
+ * normalise to `website`.
+ */
+export function resolveOgType(site = {}) {
+  const raw = String(site?.type ?? "").trim().toLowerCase();
+  return OG_VALID_TYPES.has(raw) ? raw : OG_DEFAULT_TYPE;
+}
+
+/** `og:site_name`: explicit `site.siteName`, else the product name. */
+export function resolveOgSiteName(site = {}, appName = APP_NAME) {
+  const fromSite = String(site?.siteName ?? "").trim();
+  if (fromSite) return fromSite;
+  return String(appName ?? "").trim() || APP_NAME;
 }
 
 /** Paths that can carry an app document (vs assets / API / internals). */
@@ -205,6 +258,25 @@ export function titleFromDocument(html) {
   return match ? unescapeHtml(match[1]).trim() : "";
 }
 
+/** Content of the document's `<meta name="description">`, unescaped; "" if absent. */
+export function descriptionFromDocument(html) {
+  const tags = String(html ?? "").match(/<meta\b[^>]*>/gi) ?? [];
+  for (const tag of tags) {
+    const name = /\bname\s*=\s*(["'])([\s\S]*?)\1/i.exec(tag);
+    if (!name || name[2].trim().toLowerCase() !== "description") continue;
+    const content = /\bcontent\s*=\s*(["'])([\s\S]*?)\1/i.exec(tag);
+    if (content) return unescapeHtml(content[2]).trim();
+  }
+  return "";
+}
+
+/** `og:description`: an explicit `site.description`, else the document meta description. */
+export function resolveOgDescription(site = {}, documentDescription = "") {
+  const fromSite = String(site?.description ?? "").trim();
+  if (fromSite) return fromSite;
+  return String(documentDescription ?? "").trim();
+}
+
 export function resolveOgTitle(site = {}, appName = APP_NAME, documentTitle = "") {
   const fromSite = String(site.title ?? "").trim();
   if (fromSite) return fromSite;
@@ -238,30 +310,45 @@ export function ogHeadTags({
   appName = APP_NAME,
   site = {},
   documentTitle = "",
+  documentDescription = "",
   cwd = process.cwd(),
 } = {}) {
   const title = resolveOgTitle(site, appName, documentTitle);
+  const description = resolveOgDescription(site, documentDescription);
   const publicHost = resolvePublicHost(host);
+  // Share-image origin: explicit deploy hostname > a real public request host
+  // > the canonical production URL in site.json. Vercel system hosts and bare
+  // IPs are rejected as origins, so production unfurls need that fallback.
+  const imageOrigin = publicHost ? `https://${publicHost}` : canonicalOgOrigin(site);
+  const canonicalUrl = canonicalSiteUrl(site);
+  const siteName = resolveOgSiteName(site, appName);
   const tags = [
     `<meta name="twitter:card" content="summary_large_image">`,
     `<meta property="og:title" content="${escapeHtml(title)}">`,
+    `<meta name="twitter:title" content="${escapeHtml(title)}">`,
+    `<meta property="og:type" content="${resolveOgType(site)}">`,
+    `<meta property="og:site_name" content="${escapeHtml(siteName)}">`,
   ];
-  const description = String(site.description ?? "").trim();
+  if (canonicalUrl) {
+    tags.push(`<meta property="og:url" content="${escapeHtml(canonicalUrl)}">`);
+  }
   if (description) {
     tags.push(`<meta property="og:description" content="${escapeHtml(description)}">`);
-  }
-  if (String(site.type ?? "").toLowerCase() === "x:game") {
-    tags.push(`<meta property="og:type" content="x:game">`);
+    tags.push(`<meta name="twitter:description" content="${escapeHtml(description)}">`);
   }
   const asset = resolveOgCardAsset(site, cwd);
-  if (publicHost && asset) {
+  if (imageOrigin && asset) {
     const path = asset.startsWith("/") ? asset : `/${asset}`;
-    tags.push(`<meta property="og:image" content="${escapeHtml(`https://${publicHost}${path}`)}">`);
+    const imageUrl = `${imageOrigin}${path}`;
+    tags.push(`<meta property="og:image" content="${escapeHtml(imageUrl)}">`);
     tags.push(`<meta property="og:image:width" content="1200">`);
     tags.push(`<meta property="og:image:height" content="630">`);
+    tags.push(`<meta name="twitter:image" content="${escapeHtml(imageUrl)}">`);
+    // Legacy X game-card feed banner: only for a site that still declares the
+    // x:game type (this app emits og:type=website and does not).
     const banner = String(site.banner ?? "").trim();
-    if (banner) {
-      const bannerUrl = `https://${publicHost}${banner.startsWith("/") ? banner : `/${banner}`}`;
+    if (banner && String(site.type ?? "").trim().toLowerCase() === "x:game") {
+      const bannerUrl = `${imageOrigin}${banner.startsWith("/") ? banner : `/${banner}`}`;
       tags.push(`<meta property="x:game:image" content="${escapeHtml(bannerUrl)}">`);
       tags.push(`<meta property="x:game:image:width" content="1200">`);
       tags.push(`<meta property="x:game:image:height" content="264">`);
@@ -333,7 +420,14 @@ export function injectPwaHead(html, ctx = {}) {
 
   next = insertAfterHeadOpen(
     next,
-    ogHeadTags({ host, appName, site, documentTitle, cwd }).join(""),
+    ogHeadTags({
+      host,
+      appName,
+      site,
+      documentTitle,
+      documentDescription: descriptionFromDocument(next),
+      cwd,
+    }).join(""),
   );
 
   const creatorTags = xCreatorHeadTags(creator, creatorId);
