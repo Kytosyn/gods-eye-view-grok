@@ -101,6 +101,18 @@ export const DATA_CREDITS = [
       '<a href="https://overpass-api.de/" target="_blank" rel="noopener">Overpass</a> (ODbL 1.0)',
   },
   {
+    key: 'wikidata',
+    html:
+      'Encyclopedic search (entities &amp; coordinates): ' +
+      '<a href="https://www.wikidata.org/" target="_blank" rel="noopener">Wikidata</a> (CC0 1.0)',
+  },
+  {
+    key: 'wikipedia',
+    html:
+      'Encyclopedic search (articles): ' +
+      '<a href="https://www.wikipedia.org/" target="_blank" rel="noopener">Wikipedia</a> (CC BY-SA 4.0)',
+  },
+  {
     key: 'open-meteo',
     html:
       'Cockpit current conditions: ' +

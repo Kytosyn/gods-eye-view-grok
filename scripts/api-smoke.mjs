@@ -4,10 +4,14 @@
  * Deploy). Verifies a running server — dev :8080, built preview :8081, or a
  * deployed Vercel URL — serves every public-data layer honestly:
  *
- *   1. the app document and the Cesium static bundle (copied at build),
+ *   1. the app document and the version-pinned Cesium static bundle
+ *      (`/cesium/<cesium-version>/...`, cacheable for ≥ 1 week, shipped as
+ *      `public, max-age=31536000, immutable`),
  *   2. OpenSky aircraft, adsb.lol military, CelesTrak satellites (TLE text),
  *      Launch Library 2 launches and the Overpass proxy → HTTP 200,
  *   3. keyless search (`/api/geocode?q=Tokyo`) → 200 with a Tokyo result,
+ *      keyless encyclopedic search (`/api/wiki?q=Rotterdam`) → 200 Wikidata
+ *      rows with a coordinate near Rotterdam,
  *   4. keyless vessels (`/api/ais-live`) → 200 Digitraffic rows (Baltic Sea),
  *      `/api/ais-live/track` answers an honest empty sample list,
  *   5. keyed feeds stay honest without keys: `/api/firms` 200 `keyRequired`,
@@ -64,8 +68,24 @@ async function request(baseUrl, path, { method = "GET", headers, body, timeoutMs
       // leave json null — the check reports the parse failure
     }
   }
-  return { status: res.status, contentType, text, json, ms: Date.now() - started };
+  return {
+    status: res.status,
+    contentType,
+    text,
+    json,
+    ms: Date.now() - started,
+    cacheControl: res.headers.get("cache-control") || "",
+    headers: res.headers,
+  };
 }
+
+/**
+ * The versioned Cesium tree must be cacheable for at least a week — the
+ * deployment ships `public, max-age=31536000, immutable`; anything below a
+ * week (today's `max-age=0` regression) means every page load revalidates the
+ * 6 MB Cesium.js and up to 392 asset URLs.
+ */
+const CESIUM_MIN_MAX_AGE_S = 604800;
 
 /** Each check returns { ok, detail, measured? }. */
 function buildChecks(baseUrl) {
@@ -85,12 +105,36 @@ function buildChecks(baseUrl) {
     {
       name: "cesium_static_assets",
       async run() {
-        const main = await request(baseUrl, "/cesium/Cesium.js", { timeoutMs: 30000 });
-        const worker = await request(baseUrl, "/cesium/Workers/createVerticesFromHeightmap.js", { timeoutMs: 30000 });
-        const ok = main.status === 200 && main.text.length > 1_000_000 && worker.status === 200 && worker.text.length > 0;
+        // Cesium is served from a version-pinned directory (/cesium/<version>/)
+        // so the whole tree can carry an immutable cache header. The version is
+        // read from the served document (`/`) rather than assumed, so the check
+        // works against dev, a preview build and production alike.
+        const doc = await request(baseUrl, "/", { timeoutMs: 30000 });
+        const versioned = /\/cesium\/([^/"'\s]+)\/Widgets\/widgets\.css/.exec(doc.text);
+        if (!versioned) {
+          return {
+            ok: false,
+            detail: `document (${doc.status}) has no versioned Cesium base — expected /cesium/<version>/Widgets/widgets.css`,
+          };
+        }
+        const base = `/cesium/${versioned[1]}/`;
+        const main = await request(baseUrl, `${base}Cesium.js`, { timeoutMs: 30000 });
+        const worker = await request(baseUrl, `${base}Workers/createVerticesFromHeightmap.js`, { timeoutMs: 30000 });
+        const maxAgeMatch = /max-age=(\d+)/i.exec(main.cacheControl);
+        const maxAge = maxAgeMatch ? Number(maxAgeMatch[1]) : null;
+        const cacheOk = maxAge !== null && maxAge >= CESIUM_MIN_MAX_AGE_S;
+        const ok =
+          main.status === 200 &&
+          main.text.length > 1_000_000 &&
+          worker.status === 200 &&
+          worker.text.length > 0 &&
+          cacheOk;
         return {
           ok,
-          detail: `Cesium.js ${main.status} ${main.text.length}B, Workers ${worker.status} ${worker.text.length}B`,
+          detail: `${base}Cesium.js ${main.status} ${main.text.length}B, cache-control ${JSON.stringify(
+            main.cacheControl || null,
+          )} (need max-age>=${CESIUM_MIN_MAX_AGE_S}), Workers ${worker.status} ${worker.text.length}B`,
+          measured: { base, cacheControl: main.cacheControl || null, maxAge },
         };
       },
     },
@@ -165,6 +209,31 @@ function buildChecks(baseUrl) {
           ok,
           detail: `status ${r.status}, provider ${r.json?.provider}, first ${JSON.stringify(first?.label ?? null)}`,
           measured: { provider: r.json?.provider ?? null, label: first?.label ?? null },
+        };
+      },
+    },
+    {
+      name: "api_wiki_keyless_search",
+      async run() {
+        // Keyless encyclopedic search: Wikidata entity + P625 coordinate
+        // (Wikipedia is the secondary source). Rotterdam is Q34370 at ~51.92,4.48.
+        const r = await request(baseUrl, "/api/wiki?q=Rotterdam", { timeoutMs: 45000 });
+        const rows = Array.isArray(r.json?.results) ? r.json.results : [];
+        const located = rows.find(
+          (row) => Number.isFinite(row?.lat) && Number.isFinite(row?.lon)
+            && Math.abs(row.lat - 51.9) <= 0.3 && Math.abs(row.lon - 4.48) <= 0.3,
+        );
+        const ok = r.status === 200 && rows.length >= 1 && !!located;
+        return {
+          ok,
+          detail: `status ${r.status}, provider ${r.json?.provider}, rows ${rows.length}, `
+            + `located ${located ? `${located.title} @ ${located.lat.toFixed(2)},${located.lon.toFixed(2)}` : "none"}`,
+          measured: {
+            provider: r.json?.provider ?? null,
+            rows: rows.length,
+            lat: located?.lat ?? null,
+            lon: located?.lon ?? null,
+          },
         };
       },
     },

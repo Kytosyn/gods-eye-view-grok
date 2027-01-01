@@ -65,6 +65,7 @@ import {
 } from './src/data/proxyHttp.js';
 import { createGeocodeProxy } from './src/data/geocodeProxy.js';
 import { createCelestrakProxy } from './src/data/celestrakProxy.js';
+import { createWikiProxy } from './src/data/wikiProxy.js';
 
 // Preserved re-exports: these helpers were exported from this module before
 // they moved to src/data/proxyHttp.js.
@@ -7734,6 +7735,9 @@ export function gevProxyPlugins() {
     adsbdbProxy(),
     overpassProxy(),
     createGeocodeProxy({ withNominatimSlot }),
+    // Keyless encyclopedic search (Wikidata + Wikipedia) — GET /api/wiki.
+    // Handler + contract tests live in src/data/wikiProxy.js / .test.mjs.
+    createWikiProxy(),
     militaryInstallationsProxy(),
     regionalBriefProxy(),
     weatherEffectsProxy(),
