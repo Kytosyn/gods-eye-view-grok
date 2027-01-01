@@ -74,6 +74,15 @@ export {
   readResponseTextCapped,
   requiredFiniteQueryNumber,
 };
+// Keyless proxy rate-limit table + guard live in src/data/keylessProxyGuard.js
+// so tests can import them without booting Vite; re-exported here because this
+// is the module that wires them onto the /api mounts.
+export { KEYLESS_PROXY_LIMITS, guardKeylessProxy };
+import {
+  KEYLESS_PROXY_LIMITS,
+  guardKeylessProxy,
+  makeKeylessProxyLimiter,
+} from './src/data/keylessProxyGuard.js';
 import {
   DIGITRAFFIC_LOCATIONS_URL,
   DIGITRAFFIC_VESSELS_URL,
@@ -1540,7 +1549,9 @@ function celestrakProxy() {
   return {
     name: 'celestrak-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/celestrak');
       server.middlewares.use('/api/celestrak', async (req, res) => {
+        if (!guardKeylessProxy('/api/celestrak', req, res, rateLimiter)) return;
         const group = String(req.url || '').replace(/^\//, '').split('?')[0];
         if (!/^[a-z0-9-]+$/i.test(group)) {
           res.writeHead(400, { 'Content-Type': 'text/plain' });
@@ -1677,7 +1688,9 @@ function rocketLaunchesProxy() {
   }
 
   function install(middlewares) {
+    const rateLimiter = makeKeylessProxyLimiter('/api/launches');
     middlewares.use('/api/launches', async (req, res) => {
+      if (!guardKeylessProxy('/api/launches', req, res, rateLimiter)) return;
       if (req.method !== 'GET') {
         send(res, 405, JSON.stringify({ error: 'Method Not Allowed' }), 'NONE');
         return;
@@ -2297,7 +2310,9 @@ function terrainHeightsProxy() {
   return {
     name: 'terrain-heights-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/terrain/heights');
       server.middlewares.use('/api/terrain/heights', async (req, res) => {
+        if (!guardKeylessProxy('/api/terrain/heights', req, res, rateLimiter)) return;
         const send = (status, bodyObj) => {
           if (res.headersSent) return;
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -2431,7 +2446,9 @@ function adsbdbProxy() {
   return {
     name: 'adsbdb-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/adsbdb');
       server.middlewares.use('/api/adsbdb', async (req, res) => {
+        if (!guardKeylessProxy('/api/adsbdb', req, res, rateLimiter)) return;
         await loadOnce();
         const send = (status, obj) => {
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -2973,7 +2990,9 @@ function openSkyProxy() {
   return {
     name: 'opensky-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/opensky');
       server.middlewares.use('/api/opensky', async (req, res) => {
+        if (!guardKeylessProxy('/api/opensky', req, res, rateLimiter)) return;
         try {
           const requestedMode = normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE);
           const now = Date.now();
@@ -3308,7 +3327,9 @@ function gbfsProxy() {
   return {
     name: 'gbfs-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/gbfs');
       server.middlewares.use('/api/gbfs', async (req, res) => {
+        if (!guardKeylessProxy('/api/gbfs', req, res, rateLimiter)) return;
         try {
           if (req.method !== 'GET') {
             res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -4553,7 +4574,9 @@ function cctvProxy() {
   return {
     name: 'cctv-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/cctv');
       server.middlewares.use('/api/cctv', async (req, res) => {
+        if (!guardKeylessProxy('/api/cctv', req, res, rateLimiter)) return;
         try {
           const sources = await getCctvSources();
           const sourceById = new Map(sources.map((source) => [source.id, source]));
@@ -4777,7 +4800,9 @@ function adsbLolProxy() {
   return {
     name: 'adsblol-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/adsblol/mil');
       server.middlewares.use('/api/adsblol/mil', async (req, res) => {
+        if (!guardKeylessProxy('/api/adsblol/mil', req, res, rateLimiter)) return;
         try {
           const now = Date.now();
           if (_cache && now - _cacheAt < CACHE_MS) {
@@ -4961,7 +4986,9 @@ async function serveKeylessDigitrafficAis(incoming, res) {
  */
 function aisLiveProxy() {
   function install(middlewares) {
+    const rateLimiter = makeKeylessProxyLimiter('/api/ais-live');
     middlewares.use('/api/ais-live', async (req, res) => {
+      if (!guardKeylessProxy('/api/ais-live', req, res, rateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         // Keyless deployments serve the public Digitraffic AIS feed.
@@ -5102,7 +5129,10 @@ function trackBackfillProxies() {
   }
 
   function install(middlewares) {
+    const openskyTrackRateLimiter = makeKeylessProxyLimiter('/api/opensky-track');
+    const adsblolTraceRateLimiter = makeKeylessProxyLimiter('/api/adsblol/trace');
     middlewares.use('/api/opensky-track', async (req, res) => {
+      if (!guardKeylessProxy('/api/opensky-track', req, res, openskyTrackRateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         const icao24 = String(incoming.searchParams.get('icao24') || '').trim().toLowerCase();
@@ -5127,6 +5157,7 @@ function trackBackfillProxies() {
     });
 
     middlewares.use('/api/adsblol/trace', async (req, res) => {
+      if (!guardKeylessProxy('/api/adsblol/trace', req, res, adsblolTraceRateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         const hex = String(incoming.searchParams.get('hex') || '').trim().toLowerCase();

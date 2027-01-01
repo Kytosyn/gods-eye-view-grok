@@ -4,20 +4,19 @@ import * as Cesium from 'cesium';
 /**
  * Per-layer data attribution registered into Cesium's credit display.
  *
- * Legal requirement (see DATA_SOURCES.md, findings H10/H11 in
- * docs/pre-ship-audit-2026-07-01.md): every third-party data layer this app can
- * display carries its own license and required attribution — ODbL (OSM
- * datacenters/dams, adsb.lol, Overpass roads), CC BY-NC-SA (TeleGeography
- * cables), NASA FIRMS, CelesTrak, USGS, City of Austin, GBFS operators, OpenSky.
- * The MIT code license does NOT cover this data.
+ * Legal requirement (see docs/DATA_SOURCES.md): every third-party data layer
+ * this app can display carries its own license and required attribution — ODbL
+ * (OSM datacenters/dams, adsb.lol, Overpass roads), CC BY-NC-SA (TeleGeography
+ * cables), NASA FIRMS, CelesTrak, USGS, City of Austin, GBFS operators,
+ * OpenSky. The MIT code license does NOT cover this data.
  *
  * These credits are registered ONCE at init as STATIC credits with
  * showOnScreen=false, so they live in the expandable bottom-left "Data
  * attribution" lightbox (Cesium's credit popover) rather than cluttering the
  * on-globe line. Always-present is intentional and reversible: the lightbox is
- * the app's canonical attribution surface and DATA_SOURCES.md is the
- * machine-readable index. Strings are copied verbatim from DATA_SOURCES.md — if
- * you add a data source, add it there AND here.
+ * the app's canonical attribution surface and docs/DATA_SOURCES.md is the
+ * machine-readable index. Strings are copied verbatim from
+ * docs/DATA_SOURCES.md — if you add a data source, add it there AND here.
  */
 
 /**
