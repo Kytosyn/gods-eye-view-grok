@@ -591,14 +591,15 @@ summary supplies them for the top 3 rows.
 
 ## Current gaps (as of 2027-01-01)
 
-1. **No README, no docs/, no root LICENSE, no CI.** `gev/LICENSE` is the only
-   licence text; code comments cite `docs/DATA_SOURCES.md`,
-   `docs/pre-ship-audit-2026-07-01.md` and others that are not in this repo.
-2. **`npm test` fails on a clean clone (16/195).** Failures are all tests that
-   expect sandbox-only files not committed here: `.grok/app-env.json`,
-   `.grok/skills/og/references`, and template/agent-doc checks
-   (`scripts/*.test.mjs`). Tests also pin template-shipped behaviour this app
-   has replaced.
+1. **Docs (CoS review cycle 7, card `t_1c391c47`).** Root `README.md`,
+   `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` added; stale `docs/*.md`
+   pointers in code comments removed. Root `LICENSE` is in PR #17; CI
+   (`.github/workflows/ci.yml`) is in the repo. `docs/superpowers/…` and
+   `docs/plans/…` design-note paths cited in a few comments are upstream design
+   notes and are not shipped in this repo.
+2. ~~**`npm test` fails on a clean clone (16/195).**~~ **Fixed in Stage 2** —
+   green on a clean clone: 338 tests, 332 pass, 0 fail, 6 skipped before a
+   build (4 after `npm run build`).
 3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
    (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
    geocode and voice reverse-geocode fall back to it when no Google key is set.
