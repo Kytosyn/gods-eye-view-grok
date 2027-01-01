@@ -1,11 +1,12 @@
 // @ts-nocheck
 /**
- * Keyless public AIS fallback — Fintraffic Digitraffic open AIS (Baltic Sea).
+ * Keyless public AIS source — Fintraffic Digitraffic open AIS (Baltic Sea).
  *
- * Used by /api/ais-live when no AISSTREAM_API_KEY is configured so the vessel
- * and tanker layer is not dark on a keyless public deployment. Coverage is the
- * Finnish AIS network (Baltic Sea: Gulf of Finland, Gulf of Bothnia, Turku and
- * Åland archipelagos) — the UI must say so honestly.
+ * Always served by /api/ais-live — alone when no keyed source is configured,
+ * alongside Open Waters AIS (and Pelyr when enabled) otherwise — so the vessel
+ * and tanker layer is never dark on a keyless public deployment. Coverage is
+ * the Finnish AIS network (Baltic Sea: Gulf of Finland, Gulf of Bothnia, Turku
+ * and Åland archipelagos) — the UI must say so honestly.
  *
  * Sources (keyless, no sign-up):
  *   - Locations: https://meri.digitraffic.fi/api/ais/v1/locations  (GeoJSON FeatureCollection)
@@ -27,7 +28,7 @@ export const DIGITRAFFIC_ATTRIBUTION = 'Fintraffic Digitraffic open AIS data (CC
 export const DIGITRAFFIC_COVERAGE = Object.freeze({
   region: 'Baltic Sea',
   keyless: true,
-  note: 'Keyless public AIS (Fintraffic Digitraffic) covers the Baltic Sea. Set AISSTREAM_API_KEY for global AIS coverage.',
+  note: 'Keyless public AIS (Fintraffic Digitraffic) covers the Baltic Sea. Set OPENWATERS_API_TOKEN for Open Waters AIS coverage.',
 });
 
 function cleanText(value, maxLength = 120) {
@@ -81,8 +82,8 @@ export function indexDigitrafficMetadata(vesselsMeta) {
 
 /**
  * Normalize a Digitraffic locations GeoJSON payload + vessel metadata into the
- * same row shape the AISStream proxy emits, so the client's vessel normalizer
- * (`aisLiveVessels.js`) consumes it unchanged.
+ * same row shape the /api/ais-live proxy emits, so the client's vessel
+ * normalizer (`aisLiveVessels.js`) consumes it unchanged.
  *
  * `shipType` is the numeric AIS ship type; the client maps 80-89 → TANKER
  * (vesselLabels.normalizeVesselType), 70-79 → CARGO, etc.

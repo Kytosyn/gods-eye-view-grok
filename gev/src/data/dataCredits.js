@@ -8,7 +8,8 @@ import * as Cesium from 'cesium';
  * this app can display carries its own license and required attribution — ODbL
  * (OSM datacenters/dams, adsb.lol, Overpass roads), CC BY-NC-SA (TeleGeography
  * cables), NASA FIRMS, CelesTrak, USGS, City of Austin, GBFS operators,
- * OpenSky. The MIT code license does NOT cover this data.
+ * OpenSky, Open Waters AIS (non-commercial), Fintraffic Digitraffic, Pelyr. The
+ * MIT code license does NOT cover this data.
  *
  * These credits are registered ONCE at init as STATIC credits with
  * showOnScreen=false, so they live in the expandable bottom-left "Data
@@ -43,14 +44,27 @@ export const DATA_CREDITS = [
       '(ODbL 1.0)',
   },
   {
-    key: 'aisstream',
+    key: 'openwaters',
     html:
-      'Live vessels (AIS): ' +
-      '<a href="https://aisstream.io" target="_blank" rel="noopener">AISStream.io</a> ' +
-      '(global coverage) when an operator key is configured; keyless coverage is ' +
-      'limited to the Baltic Sea: ' +
+      'Live vessels (AIS, viewer region): ' +
+      '<a href="https://openwaters.io/ais/" target="_blank" rel="noopener">Open Waters AIS</a> ' +
+      '(free personal / non-commercial use) · upstream credits: Norway NLOD, ' +
+      'Finland CC BY 4.0 (Fintraffic Digitraffic), volunteer data CC0/ODbL',
+  },
+  {
+    key: 'digitraffic',
+    html:
+      'Live vessels (AIS, Baltic Sea): ' +
       '<a href="https://www.digitraffic.fi/en/ais/" target="_blank" rel="noopener">Fintraffic Digitraffic</a> ' +
       '(open AIS data, CC BY 4.0)',
+  },
+  {
+    key: 'pelyr',
+    html:
+      'AIS data from Pelyr (pelyr.com), Pelyr Data Licence 2.0 — ' +
+      '<a href="https://pelyr.com/pelyr-data-license" target="_blank" rel="noopener">pelyr.com</a> ' +
+      '(required when Pelyr is enabled, non-commercial) · source credits per Pelyr /v1/sources ' +
+      '(Fintraffic Digitraffic CC BY 4.0, BarentsWatch NLOD)',
   },
   {
     key: 'celestrak',

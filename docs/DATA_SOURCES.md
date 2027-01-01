@@ -20,8 +20,9 @@ production through `server/middleware/gev-api.ts` + `gev/connect-adapter.mjs`.
 | Esri on-screen notice (not in `DATA_CREDITS`) | Satellite basemap (default) | Esri World Imagery — `services.arcgisonline.com/…/World_Imagery/MapServer` | Esri terms | Powered by Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community (rendered as the required on-screen notice) | no |
 | `opensky` | Civil aircraft, flight tracks | OpenSky Network — `opensky-network.org/api/states/all`, `/tracks/all` via `/api/opensky`, `/api/opensky-track` | OpenSky Network terms (non-commercial) | Flights: OpenSky Network — Schäfer et al., “Bringing Up OpenSky”, IPSN 2014 · opensky-network.org | optional (`OPENSKY_CLIENT_ID`/`OPENSKY_CLIENT_SECRET`) |
 | `adsblol` | Military aircraft, aircraft traces, bounded regional flight fallback | adsb.lol — `api.adsb.lol/v2/mil`, `/v2/lat/…`, `adsb.lol/data/traces/…` via `/api/adsblol/mil`, `/api/adsblol/trace` | ODbL 1.0 | adsb.lol (ODbL 1.0) | no |
-| `aisstream` | Live vessels, global (AIS) | AISStream.io WebSocket via `/api/ais-live` | AISStream operator terms | AISStream.io; keyless Baltic Sea coverage: Fintraffic Digitraffic (open AIS data, CC BY 4.0) | optional (`AISSTREAM_API_KEY`) |
-| `aisstream` (keyless) | Live vessels / tankers, Baltic Sea | Fintraffic Digitraffic — `meri.digitraffic.fi/api/ais/v1/locations` + `/vessels` via `/api/ais-live` | CC BY 4.0 | Fintraffic Digitraffic (open AIS data, CC BY 4.0) | no |
+| `openwaters` | Live vessels, viewer region (AIS) | Open Waters AIS — `wss://ais.openwaters.io/v0/stream` via `/api/ais-live` (one shared connection, bounded region ≤400 sq deg, default Singapore) | Open Waters AIS free personal plan (**personal / non-commercial use only**); source credits: Norway NLOD, Finland CC BY 4.0, volunteer data CC0/ODbL | Open Waters AIS (https://openwaters.io/ais/); source credits: Norway NLOD, Finland CC BY 4.0 (Fintraffic Digitraffic), volunteer data CC0/ODbL | optional (`OPENWATERS_API_TOKEN`) |
+| `digitraffic` | Live vessels / tankers, Baltic Sea (AIS) | Fintraffic Digitraffic — `meri.digitraffic.fi/api/ais/v1/locations` + `/vessels` via `/api/ais-live` (always on, alone when no keyed source is configured) | CC BY 4.0 | Fintraffic Digitraffic (open AIS data, CC BY 4.0) | no |
+| `pelyr` | Live vessels, viewer region (AIS, **disabled by default**) | Pelyr OPEN-AIS — `GET https://api.pelyr.com/v1/vessels` (one box ≤3.5M km², ≤1,000 vessels, 2 req/min cached 30 s) and `wss://stream.pelyr.com/v1/stream` via `/api/ais-live` | **Pelyr Data Licence 2.0** — non-commercial on Free; no re-publication as a file/feed/API, no relaying, no bulk extraction | AIS data from Pelyr (pelyr.com), Pelyr Data Licence 2.0; source credits per Pelyr `/v1/sources` (Fintraffic CC BY 4.0, BarentsWatch NLOD) | optional (`PELYR_API_KEY`, plus `PELYR_ENABLED=1` opt-in — browser sign-up required) |
 | `celestrak` | Satellites (TLEs) | CelesTrak — `celestrak.org/NORAD/elements/gp.php` via `/api/celestrak` | CelesTrak public TLEs | Satellites (TLEs): CelesTrak (celestrak.org), Dr. T.S. Kelso | no |
 | `launch-library-2` | Rocket launches | Launch Library 2 — `ll.thespacedevs.com/2.3.0/launches/` via `/api/launches` | LL2 API terms | Space mission launch, payload & recovery metadata: Launch Library 2 — The Space Devs | no (optional token) |
 | `usgs` | Earthquakes | USGS all-day feed — `earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson` (browser-side, no proxy) | U.S. public domain | Earthquakes: Data courtesy of the U.S. Geological Survey | no |
@@ -76,6 +77,22 @@ The proxies are designed to stay inside each upstream's public limits:
   data.
 - **Fintraffic Digitraffic** — requires `Accept-Encoding: gzip`; vessel
   positions are cached 20 s fresh / 10 min stale, vessel metadata 6 hours.
+- **Open Waters AIS** — free personal plan: 2 streams, 50 messages/second,
+  subscription area up to 400 sq deg (~20 by 20 degrees). The proxy keeps ONE
+  shared stream, follows the viewer's region (bounds sent as `lat`/`lon`,
+  clamped to the limit; bounded Singapore default when absent), sends an
+  identifying User-Agent (`GodsEyeView/0.1 (ais-proxy; +repo)`), re-subscribes
+  on the same socket when the viewer moves (throttled 30 s) and closes the
+  socket after 120 s without requests so warm serverless instances free their
+  slot. Rows older than 30 min are dropped.
+- **Pelyr** — free plan: 2 streams, 10 boxes / 3.5M km², 2 REST requests/min,
+  1,000 vessels per response. The proxy uses REST only (`GET /v1/vessels`,
+  one clamped viewer box, `max=1000`), caches the snapshot 30 s, shares
+  in-flight requests and maps ONLY minimal map-display fields (mmsi, lat, lon,
+  sog, cog, heading, name/type/destination) — raw frames/NMEA are never
+  relayed. **Disabled by default** (`PELYR_ENABLED=1` + `PELYR_API_KEY`
+  required) until Pelyr confirms public map-display use; skipped cleanly when
+  the key is absent.
 - **Overpass** — 7-day disk cache (30 days for boundary queries), 22 s
   upstream timeout, mirror failover.
 - **NASA FIRMS** — 5,000 transactions / 10 min per `FIRMS_MAP_KEY`; responses
@@ -100,6 +117,13 @@ never written to.
   requires the OpenStreetMap attribution; CC BY-SA 4.0 (Wikipedia) and CC BY
   4.0 sources require attribution and share-alike where stated; TeleGeography
   cable data is **CC BY-NC-SA 3.0** and may not be used commercially.
+  **Open Waters AIS** free access is for **personal / non-commercial use only**
+  (commercial use needs an Open Waters plan) and its feeds require Norway NLOD,
+  Finland CC BY 4.0 and volunteer CC0/ODbL credits. **Pelyr** data is under the
+  **Pelyr Data Licence 2.0**: non-commercial on the Free plan, may not be
+  re-published as a file/feed/API, relayed or bulk-extracted — the proxy serves
+  only minimal map-display fields for the current view and Pelyr stays disabled
+  by default until Pelyr confirms public map-display use.
 - **3D models:** CC BY 4.0, credited per model in `public/models/README.md`.
 - **In-app surface:** every credit above is registered into Cesium's
   "Data attribution" lightbox at startup (`registerDataCredits`) or when the

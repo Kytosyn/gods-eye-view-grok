@@ -70,7 +70,7 @@ GET  /api/opensky-track      OpenSky /tracks/all by icao24
 GET  /api/adsblol/mil        adsb.lol military aircraft
 GET  /api/adsblol/trace      adsb.lol tar1090 trace by hex
 GET  /api/adsbdb             callsign / aircraft lookup
-GET  /api/ais-live           vessels: AISStream (keyed) or Digitraffic (keyless, Baltic)
+GET  /api/ais-live           vessels: Open Waters (viewer region) + Digitraffic (Baltic) + Pelyr (opt-in)
 GET  /api/ais-live/track     vessel track (empty keyless)
 GET  /api/celestrak          TLEs (six constellation groups)
 GET  /api/launches           Launch Library 2

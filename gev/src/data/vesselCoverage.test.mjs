@@ -5,10 +5,12 @@ import assert from 'node:assert/strict';
 import {
   KEYLESS_AIS_COVERAGE_NOTE,
   VESSEL_COVERAGE_EXTENT,
+  aisSourceRegionSummary,
   classifyCoverageView,
   coverageExtentDegrees,
   keylessCoverageRegion,
   normalizeAisCoverage,
+  normalizeAisSources,
   vesselCoverageNotice,
 } from './vesselCoverage.js';
 import { DIGITRAFFIC_COVERAGE } from './digitrafficAis.js';
@@ -53,7 +55,7 @@ test('normalizeAisCoverage keeps only plain fields and rejects junk', () => {
   assert.deepEqual(normalizeAisCoverage(DIGITRAFFIC_COVERAGE), {
     region: 'Baltic Sea',
     keyless: true,
-    note: 'Keyless public AIS (Fintraffic Digitraffic) covers the Baltic Sea. Set AISSTREAM_API_KEY for global AIS coverage.',
+    note: 'Keyless public AIS (Fintraffic Digitraffic) covers the Baltic Sea. Set OPENWATERS_API_TOKEN for Open Waters AIS coverage.',
   });
   assert.deepEqual(normalizeAisCoverage({ region: ' Baltic Sea ', keyless: true }), {
     region: 'Baltic Sea',
@@ -94,9 +96,9 @@ test('vesselCoverageNotice shows the standing Baltic note when the view is insid
   assert.equal(notice.inExtent, 'inside');
   assert.equal(notice.outOfCoverage, false);
   assert.equal(notice.short, KEYLESS_AIS_COVERAGE_NOTE);
-  assert.equal(notice.short, 'Baltic Sea only · global AIS needs AISSTREAM_API_KEY');
+  assert.equal(notice.short, 'Baltic Sea only · Open Waters AIS needs OPENWATERS_API_TOKEN');
   assert.equal(notice.text, KEYLESS_AIS_COVERAGE_NOTE);
-  assert.match(notice.note, /Set AISSTREAM_API_KEY for global AIS coverage/);
+  assert.match(notice.note, /Set OPENWATERS_API_TOKEN for Open Waters AIS coverage/);
 });
 
 test('vesselCoverageNotice explains an empty vessel layer outside the Baltic extent', () => {
@@ -112,7 +114,7 @@ test('vesselCoverageNotice explains an empty vessel layer outside the Baltic ext
     assert.notEqual(notice.text, notice.short);
     assert.match(notice.text, /No vessels in this view/);
     assert.match(notice.text, /Baltic Sea only/);
-    assert.match(notice.text, /AISSTREAM_API_KEY/);
+    assert.match(notice.text, /OPENWATERS_API_TOKEN/);
   }
   // Vessels still loaded (Baltic rows from the feed) → keep the standing note.
   const loaded = vesselCoverageNotice({
@@ -150,7 +152,7 @@ test('vesselCoverageNotice uses the payload region when it differs from the defa
   assert.equal(notice.region, 'Gulf of Bothnia');
   assert.equal(notice.outOfCoverage, true);
   assert.match(notice.text, /covers the Gulf of Bothnia only/);
-  assert.equal(notice.short, 'Gulf of Bothnia only · global AIS needs AISSTREAM_API_KEY');
+  assert.equal(notice.short, 'Gulf of Bothnia only · Open Waters AIS needs OPENWATERS_API_TOKEN');
 });
 
 test('layerFeedState never stringifies a coverage object into [object Object]', () => {
@@ -180,7 +182,7 @@ test('layer panel meta text shows the Baltic coverage note for the keyless feed'
     coverageOutOfExtent: false,
   };
   const meta = panel._buildMetaText({ id: 'ais-live-vessels', name: 'Live AIS Vessels', enabled: true, stats: baseStats });
-  assert.match(meta, /^Digitraffic Open AIS \(Baltic Sea\) · just now · Baltic Sea only · global AIS needs AISSTREAM_API_KEY$/);
+  assert.match(meta, /^Digitraffic Open AIS \(Baltic Sea\) · just now · Baltic Sea only · Open Waters AIS needs OPENWATERS_API_TOKEN$/);
   assert.doesNotMatch(meta, /\[object Object\]/);
 
   // Stale keyless feed keeps the coverage note after the retry countdown.
@@ -202,19 +204,104 @@ test('layer panel meta text shows the Baltic coverage note for the keyless feed'
       lastUpdate: null,
       source: 'Digitraffic Open AIS (Baltic Sea)',
       coverageNote: KEYLESS_AIS_COVERAGE_NOTE,
-      coverageNotice: 'No vessels in this view — keyless public AIS covers the Baltic Sea only. Set AISSTREAM_API_KEY for global AIS coverage.',
+      coverageNotice: 'No vessels in this view — keyless public AIS covers the Baltic Sea only. Set OPENWATERS_API_TOKEN for Open Waters AIS coverage.',
       coverageOutOfExtent: true,
     },
   });
   assert.match(outsideMeta, /^ON · Digitraffic Open AIS \(Baltic Sea\) · No vessels in this view — keyless public AIS covers the Baltic Sea only/);
   assert.doesNotMatch(outsideMeta, /just now/);
 
-  // No coverage fields (keyed AISStream / other layers): panel text is unchanged.
+  // No coverage fields (multi-source payload without per-source coverage /
+  // other layers): panel text shows the reported source label only.
   const keyedMeta = panel._buildMetaText({
     id: 'ais-live-vessels',
     name: 'Live AIS Vessels',
     enabled: true,
-    stats: { count: 42, lastUpdate: Date.now(), source: 'AISStream (live)' },
+    stats: { count: 42, lastUpdate: Date.now(), source: 'Live AIS (live)' },
   });
-  assert.equal(keyedMeta, 'AISStream (live) · just now');
+  assert.equal(keyedMeta, 'Live AIS (live) · just now');
+});
+
+// ── Multi-source payloads (Open Waters + Digitraffic + Pelyr) ───────────────
+
+const MULTI_SOURCES = Object.freeze([
+  {
+    id: 'openwaters',
+    label: 'Open Waters AIS',
+    status: 'live',
+    coverage: 'Singapore (1.00–1.60°N, 103.50–104.30°E)',
+    region: { south: 1, west: 103.5, north: 1.6, east: 104.3 },
+    attribution: 'Open Waters AIS (https://openwaters.io/ais/)',
+    rowCount: 42,
+  },
+  {
+    id: 'digitraffic',
+    label: 'Digitraffic Open AIS (Baltic Sea)',
+    status: 'live',
+    coverage: 'Baltic Sea',
+    region: null,
+    attribution: 'Fintraffic Digitraffic open AIS data (CC BY 4.0)',
+    rowCount: 757,
+  },
+]);
+
+test('normalizeAisSources keeps only plain display fields and drops junk', () => {
+  const normalized = normalizeAisSources([
+    ...MULTI_SOURCES,
+    { id: '', label: 'no id' },
+    { id: 'x', label: '' },
+    'garbage',
+    { id: 'pelyr', label: 'Pelyr AIS', status: 'disabled', coverage: 'disabled', region: { south: 'nope' }, rowCount: 'NaN' },
+  ]);
+  assert.equal(normalized.length, 3);
+  assert.deepEqual(normalized[0], {
+    id: 'openwaters',
+    label: 'Open Waters AIS',
+    status: 'live',
+    coverage: 'Singapore (1.00–1.60°N, 103.50–104.30°E)',
+    attribution: 'Open Waters AIS (https://openwaters.io/ais/)',
+    region: { south: 1, west: 103.5, north: 1.6, east: 104.3 },
+    rowCount: 42,
+  });
+  assert.equal(normalized[1].region, null);
+  assert.equal(normalized[2].region, null);
+  assert.equal(normalized[2].rowCount, 0);
+  assert.equal(normalizeAisSources(null).length, 0);
+});
+
+test('aisSourceRegionSummary says which regions each source covers and skips disabled ones', () => {
+  const normalized = normalizeAisSources([
+    ...MULTI_SOURCES,
+    { id: 'pelyr', label: 'Pelyr AIS', status: 'disabled', coverage: 'disabled' },
+    { id: 'openwaters2', label: 'Unconfigured', status: 'missing-key', coverage: 'not configured' },
+  ]);
+  const summary = aisSourceRegionSummary(normalized);
+  assert.match(summary, /Open Waters AIS — Singapore \(1\.00–1\.60°N, 103\.50–104\.30°E\)/);
+  assert.match(summary, /Digitraffic Open AIS \(Baltic Sea\)/);
+  assert.doesNotMatch(summary, /Pelyr/);
+  assert.doesNotMatch(summary, /Unconfigured/);
+});
+
+test('vesselCoverageNotice lists multi-source regions and explains an empty view', () => {
+  const loaded = vesselCoverageNotice({ coverage: null, camera: null, count: 10, sources: MULTI_SOURCES });
+  assert.equal(loaded.region, 'Multiple regions');
+  assert.equal(loaded.outOfCoverage, false);
+  assert.match(loaded.short, /Open Waters AIS — Singapore/);
+  assert.match(loaded.short, /Digitraffic Open AIS \(Baltic Sea\)/);
+  assert.equal(loaded.text, loaded.short);
+
+  const empty = vesselCoverageNotice({ coverage: null, camera: null, count: 0, sources: MULTI_SOURCES });
+  assert.equal(empty.outOfCoverage, true);
+  assert.match(empty.text, /^No vessels in this view — live AIS sources cover: /);
+
+  // Disabled sources alone produce no notice at all.
+  assert.equal(
+    vesselCoverageNotice({
+      coverage: null,
+      camera: null,
+      count: 0,
+      sources: [{ id: 'pelyr', label: 'Pelyr AIS', status: 'disabled', coverage: 'disabled' }],
+    }),
+    null,
+  );
 });

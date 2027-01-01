@@ -47,11 +47,11 @@ export const KEY_SETUP_KEYS = Object.freeze([
     tier: 'metered',
   }),
   Object.freeze({
-    id: 'aisstream',
-    title: 'AISSTREAM',
-    unlocks: 'Live ships, worldwide',
-    getUrl: 'https://aisstream.io',
-    envVars: Object.freeze(['AISSTREAM_API_KEY']),
+    id: 'openwaters',
+    title: 'OPEN WATERS AIS',
+    unlocks: 'Live ships, viewer-centred region (free personal plan)',
+    getUrl: 'https://openwaters.io/ais/',
+    envVars: Object.freeze(['OPENWATERS_API_TOKEN']),
     tier: 'free',
   }),
   Object.freeze({

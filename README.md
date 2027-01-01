@@ -19,9 +19,12 @@ tanker/ship tracking — public data sources only.
   by default; optional photoreal 3D tiles with a Google Maps or Cesium ion key.
 - **Aircraft** — civil traffic from the OpenSky Network (anonymous, no key) and
   military aircraft from adsb.lol; callsign/aircraft lookups via adsbdb.
-- **Ships and tankers** — keyless Fintraffic Digitraffic open AIS for the
-  **Baltic Sea** (coverage is labelled in the UI), or global AIS via AISStream
-  when an operator key is configured. Tankers are ship type 80–89.
+- **Ships and tankers** — multi-source live AIS: Open Waters AIS for the
+  viewer's region (bounded, free personal plan; default Singapore) when
+  `OPENWATERS_API_TOKEN` is configured, keyless Fintraffic Digitraffic open AIS
+  for the **Baltic Sea** always, and optional Pelyr AIS (REST, disabled unless
+  `PELYR_ENABLED=1`). Coverage and credits are labelled in the UI. Tankers are
+  ship type 80–89.
 - **Satellites** — live positions from CelesTrak TLEs (stations, visual, geo,
   GPS, GLONASS, Galileo; 800+ objects).
 - **Earthquakes** (USGS), **active fires** (NASA FIRMS VIIRS — key required,
@@ -55,7 +58,7 @@ layer requires a key to render — keyed layers show their honest state instead.
 | Satellite basemap | Esri World Imagery | Esri, Maxar, Earthstar Geographics (in-app credit) |
 | Aircraft (civil) | OpenSky Network; adsb.lol regional fallback | OpenSky non-commercial; adsb.lol ODbL 1.0 |
 | Military aircraft | adsb.lol | ODbL 1.0 |
-| Ships / tankers | Fintraffic Digitraffic (Baltic Sea, keyless); AISStream (keyed) | Digitraffic CC BY 4.0; AISStream operator terms |
+| Ships / tankers | Open Waters AIS (viewer region, non-commercial); Fintraffic Digitraffic (Baltic Sea, keyless); Pelyr AIS (disabled by default) | Open Waters AIS free personal terms + Norway NLOD / Finland CC BY 4.0 / volunteer CC0/ODbL; Digitraffic CC BY 4.0; Pelyr Data Licence 2.0 |
 | Satellites | CelesTrak (Dr. T.S. Kelso) | CelesTrak public TLEs |
 | Earthquakes | USGS | U.S. Geological Survey, public domain |
 | Roads / search | OpenStreetMap via Overpass, Nominatim, Photon | © OpenStreetMap contributors, ODbL 1.0 |
