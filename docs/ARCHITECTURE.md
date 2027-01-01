@@ -7,8 +7,9 @@ document, routing, SSR entrypoint and the production serverless function. This
 file is the module map: where things live, how a request reaches a proxy in dev
 vs production, and what the build emits.
 
-See [`ROADMAP.md`](ROADMAP.md) for the verified status baseline and
-[`DATA_SOURCES.md`](DATA_SOURCES.md) for every upstream and its licence.
+See [`../README.md`](../README.md) for what the product does and how to run,
+test and deploy it, [`ROADMAP.md`](ROADMAP.md) for the verified status baseline
+and [`DATA_SOURCES.md`](DATA_SOURCES.md) for every upstream and its licence.
 
 ## Repository layout
 
@@ -27,7 +28,7 @@ See [`ROADMAP.md`](ROADMAP.md) for the verified status baseline and
 | `gev/src/voice/`, `gev/src/scenes/`, `gev/src/overlays/`, `gev/src/styles/` | Voice actions / realtime, scripted scenes, overlay widgets, style presets |
 | `gev/vite.config.js` | Every `/api/*` proxy handler, defined once (`gevProxyPlugins()`, `collectGevMiddlewares()`) |
 | `server/middleware/` | Nitro server middleware used by the production build |
-| `scripts/` | Build helpers, unit tests, smoke checks and deploy gates |
+| `scripts/` | Build helpers, unit tests, smoke checks, deploy gate and docs consistency gate |
 | `docs/` | This file, `ROADMAP.md`, `DATA_SOURCES.md` |
 | `public/` | Static assets: icons, `og.jpg` share card, 3D models (`public/models`, attribution in its README), `robots.txt` |
 | `migrations/` | Optional local database migrations (Postgres/PGLite is not required to run the globe) |
@@ -57,9 +58,17 @@ Every proxy handler is written once in `gev/vite.config.js` as a Connect-style
 middleware (`(req, res) => …`, which can also be driven from a `Request` via
 `gev/connect-adapter.mjs`). Shared helpers live in
 `gev/src/data/proxyHttp.js` (rate limiter, client key, request coalescing,
-capped body reads, regional fetch, Overpass mirrors); pure normalizers live in
-dedicated modules (`keylessGeocode.js`, `digitrafficAis.js`, `wikiSearch.js`,
-`firmsCsv.js`, …) so unit tests can import them without a server.
+capped body reads, regional fetch, Overpass mirrors). Pure normalizers and
+contract modules live in dedicated files so unit tests can import them without
+a server: `keylessGeocode.js` and `geocodeProxy.js` (`/api/geocode`),
+`wikiSearch.js` and `wikiProxy.js` (`/api/wiki`), `openskyRegion.js` (bbox /
+anchor / default region and the adsb.lol regional fallback geometry),
+`aisSources.js` (`/api/ais-live` multi-source merge), `openWatersAis.js`,
+`pelyrAis.js`, `digitrafficAis.js` and `vesselCoverage.js` (keyless coverage
+outline), `firmsCsv.js`, `terrainHeightsProxy.js`, and `keylessProxyGuard.js`
+(per-mount rate limits, 60 s window, per-client + global). `clientKey(req, env)`
+in `proxyHttp.js` is deployment-aware: with `VERCEL` set it uses the client IP
+Vercel writes at the edge, otherwise the socket peer address.
 
 **Dev / preview** — `gevProxyPlugins()` registers each mount on Vite's
 middleware stack:
@@ -88,7 +97,8 @@ GET  /api/radio              Radio Browser directory + mirror discovery
 GET  /api/regional-brief     Nominatim + Open-Meteo + Google News RSS / GDELT
 GET  /api/weather-effects    Open-Meteo
 GET  /api/military-installations  OSM installation context
-GET  /api/google/…           keyed Google Places / Geocoding (when keyed)
+GET  /api/google/nearby-places  keyed Google Places nearby search (when keyed)
+GET  /api/google/text-search    keyed Google Places text search (when keyed)
 POST /api/openai/hud-summary keyed HUD summary (when keyed)
 POST /api/realtime/token     keyed OpenAI realtime client secret
 POST /api/realtime/debug-log dev-only log sink (204 no-op on serverless)
@@ -146,19 +156,26 @@ its logic with the dev plugin via `scripts/pwa-chrome-shared.mjs` +
 ## Tests and gates
 
 - `npm test` runs `node --test 'scripts/**/*.test.mjs'` (build helpers, smoke
-  rules, proxy contracts), `node --test 'gev/src/**/*.test.mjs'` (pure data
-  normalizers, boot cache/debug bar, deploy adapter) and the TypeScript tests
-  (`src/lib/app-data`, `src/lib/auth`).
-- `npm run check:deploy` (`scripts/check-deploy-artifact.mjs`) asserts the
-  built `.vercel/output` without external network: config routes, the pinned
-  Cesium tree and its immutable header route, the function entrypoint, and a
-  boot of the real function (`srvx --prod`, `VERCEL=1`) that checks the app
-  document, the `/api/geocode` 400/405 contract, `/api/firms` keyless state and
-  that nothing was written to the checkout or output tree.
-- `npm run test:api` (`scripts/api-smoke.mjs`) checks 15 served endpoints and
-  assets against a base URL (default `http://127.0.0.1:8080`).
-- `npm run test:browser` (`scripts/globe-smoke.mjs`) drives the real globe in
+  rules, proxy contracts, docs consistency), `node --test
+  'gev/src/**/*.test.mjs'` (pure data normalizers, boot cache/debug bar,
+  deploy adapter) and the TypeScript tests (`src/lib/app-data`,
+  `src/lib/auth`). `scripts/docs-consistency.test.mjs` keeps `DATA_CREDITS`
+  keys, relative README/docs links and the README's env-var table in step with
+  the code.
+- `npm run check:deploy` (`scripts/check-deploy-artifact.mjs`) runs 19
+  deterministic assertions on the built `.vercel/output` without external
+  network: config routes, the pinned Cesium tree and its immutable header
+  route, the bundled `ws` AIS transport, the function entrypoint, and a boot of
+  the real function (`srvx --prod`, `VERCEL=1`) that checks the app document,
+  the `/api/geocode` 400/405 contract, `/api/firms` keyless state and that
+  nothing was written to the checkout or output tree.
+- `npm run test:api` (`scripts/api-smoke.mjs`) checks 16 served endpoints and
+  assets against a base URL (default `http://127.0.0.1:8080`; `--url` and
+  `--out` override the base and the report directory).
+- `npm run test:browser` (`scripts/globe-smoke.mjs`) runs 14 checks in
   Chromium: canvas render, satellite basemap, layer counts, keyless search,
   desktop and mobile overflow, zero page errors and zero failed API requests.
+  It refuses non-loopback hosts unless `BROWSER_ALLOW_EXTERNAL_HOST=1` is set,
+  which is required to smoke production.
 - CI (`.github/workflows/ci.yml`) runs `npm ci` → `typecheck` → `lint` →
   `build` → `check:deploy` → `test` on `main` pushes and every pull request.

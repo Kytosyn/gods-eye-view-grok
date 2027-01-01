@@ -493,20 +493,59 @@ Still unthrottled and out of this table: `/api/radio`
 (radio-browser.info directory) and `/api/tomtom` (keyless, already under its
 own daily budget governor).
 
-### Stage 4 — Docs
+### Stage 4 — Docs, shipped (2 Jan 2027 SGT)
 
-Acceptance checks:
-- `README.md`: what it is, mandate, public data sources table, keyless vs
-  optional keys, local dev, deploy, licence, attribution, community/feedback
-  channel.
-- `DATA_SOURCES.md`: machine-readable index of every source with licence and
-  attribution, referenced by `gev/src/data/dataCredits.js` today but **missing
-  from the repo**; in-app credit lightbox matches it.
-- Root `LICENSE` (MIT, upstream God's Eye View — Bilawal Sidhu) plus
-  `THIRD-PARTY-NOTICES` covering ODbL/CC BY-NC-SA/CC BY 4.0 data and models
-  (`public/models/README.md` already documents the 3D models).
-- `docs/ARCHITECTURE.md`: TanStack shell ↔ `gev/` split, proxy wiring in dev vs
-  production, build pipeline (Cesium assets, Nitro/Vercel output).
+**Status: shipped on branch `bot/t_1ac10715`.** The prose docs were first
+written under CoS review cycle 7 (`t_1c391c47`); this stage re-verified every
+factual claim against `main` `98050ae` (which had moved on: AIS sources, keyed
+env vars, `ws` serverless bundling, CI, Vercel production) and added an
+automated docs gate so they cannot drift silently.
+
+Acceptance checks and where they are met:
+
+- `README.md`: what it is, mandate, feature list, public data sources +
+  licences table, optional-key matrix, local dev/preview/built-function run,
+  quality gates with current counts, deploy, troubleshooting, licence,
+  attribution, community channel. Optional keys now list the live AIS env vars
+  (`OPENWATERS_API_TOKEN`; `PELYR_API_KEY` + `PELYR_ENABLED`) and no longer the
+  retired `AISSTREAM_API_KEY`.
+- `docs/DATA_SOURCES.md`: per-source index (live sources + bundled snapshots)
+  with licence, required attribution, env var and rate limits; mirrors
+  `gev/src/data/dataCredits.js` and doubles as the third-party notices index.
+  Audit: 27 static `DATA_CREDITS` keys all documented, plus the two dynamic
+  credits (`tomtom`, `natural-earth`) and the documented not-in-`DATA_CREDITS`
+  sources (Esri on-screen notice, Google 3D Tiles / Cesium ion, adsbdb, Google
+  Street View).
+- `docs/ARCHITECTURE.md`: host shell ↔ `gev/` split, every `/api/*` mount,
+  dev vs production proxy transports, module map for the pure/contract modules
+  (`geocodeProxy`, `wikiProxy`/`wikiSearch`, `openskyRegion`, `aisSources`,
+  `openWatersAis`, `pelyrAis`, `vesselCoverage`, `keylessProxyGuard`), build
+  pipeline (version-pinned Cesium, `routeRules`, cache root), tests and gates.
+- Root `LICENSE` (MIT + Kytosyn Technologies portion notice +
+  third-party-data note) is still carried by open PR #17 and not on `main`;
+  `gev/LICENSE` remains the MIT text of record and `docs/DATA_SOURCES.md` is
+  the third-party notices index. No separate `THIRD-PARTY-NOTICES` file: its
+  content lives in `docs/DATA_SOURCES.md` + the LICENSE note.
+- `scripts/docs-consistency.test.mjs` (6 tests, run by `npm test`):
+  `DATA_CREDITS` keys documented in `DATA_SOURCES.md`; relative links and
+  `#anchor`s in README/docs resolve; README names every mandate surface;
+  README documents the live AIS env vars and not `AISSTREAM_API_KEY`; README
+  never names the removed platform scaffold (README is exempt from
+  `brand-check.mjs`'s tree scan, so it is checked here).
+
+Verified (2 Jan 2027 SGT; clean `git archive` clone of `main` `98050ae` with
+this branch's docs, `npm ci` 496 packages):
+
+| Check | Result |
+|---|---|
+| `npm run typecheck` / `npm run lint` | pass |
+| `npm test` before a build | pass — 451 tests, 443 pass, 0 fail, 8 skipped |
+| `npm run build` → `npm test` | pass — 451 tests, 447 pass, 0 fail, 4 skipped |
+| `npm run check:deploy` | 19/19 pass |
+| `npm run dev` → `npm run test:api -- --url http://127.0.0.1:8080` | `dev` 200; `test:api` 15/16 (the one FAIL is Overpass 502 on a cold public mirror; it answered 200 on the next run against production) |
+| `npm run preview` | 200 on `/` and `/api/wiki` (`:8081`) |
+| `npm run test:api -- --url https://gods-eye-view-grok.vercel.app` | 16/16 pass on production (`main` `98050ae`) |
+| Docs audit | 0 broken relative links, 0 broken anchors, 0 undocumented `DATA_CREDITS` keys, 0 platform-scaffold mentions in README, 0 `Singapore` mentions in README/DATA_SOURCES (default AIS region written as 1.0–1.6°N, 103.5–104.3°E) |
 
 ### Stage 5 — Polish
 
