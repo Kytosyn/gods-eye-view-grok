@@ -1,6 +1,7 @@
 // @ts-nocheck
 import * as Cesium from 'cesium';
 import { StyleManager } from './ui.js';
+import { CESIUM_BASE_URL } from './cesiumBase.js';
 import { flyToAustin } from './camera.js';
 import { DataLayerManager } from './data/manager.js';
 import flightsLayer from './data/flights.js';
@@ -96,7 +97,7 @@ async function initInternal() {
   }
 
   try {
-    if (!window.CESIUM_BASE_URL) window.CESIUM_BASE_URL = '/cesium/';
+    if (!window.CESIUM_BASE_URL) window.CESIUM_BASE_URL = CESIUM_BASE_URL;
     mountBootDebugBar();
     setBootStatus(loaderStatus, 'webgl', 'Checking WebGL...', window.CESIUM_BASE_URL);
     await yieldToPaint();
@@ -112,7 +113,7 @@ async function initInternal() {
     const assets = await probeCesiumAssets(window.CESIUM_BASE_URL);
     reportBootProbes({ assets });
     if (!assets.ok) {
-      throw new Error(`Cesium workers missing (${assets.detail}). The globe cannot start without /cesium/Workers.`);
+      throw new Error(`Cesium workers missing (${assets.detail}). The globe cannot start without ${CESIUM_BASE_URL}Workers.`);
     }
     completeBootPhase('assets', { status: 'ok', detail: assets.detail, probe: { assets } });
 
@@ -179,9 +180,9 @@ async function initInternal() {
 
     // Register per-layer data attribution into the "Data attribution" popover.
     // Required by each source's license (ODbL, CC BY-NC-SA, NASA FIRMS, etc.);
-    // strings are verbatim from DATA_SOURCES.md. Static + always-present in the
+    // strings mirror docs/DATA_SOURCES.md. Static + always-present in the
     // expandable bottom-left credit lightbox (showOnScreen=false), so they never
-    // clutter the on-globe line. See docs/pre-ship-audit-2026-07-01.md H11.
+    // clutter the on-globe line.
     registerDataCredits(viewer);
 
     // Hide Cesium's default globe — Google Photorealistic 3D Tiles provide their own

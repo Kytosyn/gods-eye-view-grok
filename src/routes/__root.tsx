@@ -1,6 +1,7 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { AuthProvider } from "@/lib/auth/provider";
 import appCss from "../styles.css?url";
+import { CESIUM_BASE_URL } from "../../gev/src/cesiumBase.js";
 
 const APP_NAME = "God's Eye View";
 
@@ -20,7 +21,7 @@ export const Route = createRootRoute({
     links: [
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
       { rel: "stylesheet", href: appCss },
-      { rel: "stylesheet", href: "/cesium/Widgets/widgets.css" },
+      { rel: "stylesheet", href: `${CESIUM_BASE_URL}Widgets/widgets.css` },
       { rel: "manifest", href: "/manifest.webmanifest" },
       { rel: "apple-touch-icon", href: "/icon-180.png" },
       { rel: "preconnect", href: "https://fonts.googleapis.com" },
