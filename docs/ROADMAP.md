@@ -271,6 +271,9 @@ Shipped on branch `bot/t_431f55a7`:
   `Cache-Control: public, max-age=31536000, immutable`. The same rule is
   emitted into `.vercel/output/config.json` from the Nitro `routeRules`
   (`/cesium/<version>/**`) so the filesystem handle serves the tree with it.
+  A second `headers` block (`source: "/(.*)"`) carries the same baseline
+  security header set as `server/middleware/00-security-headers.ts` for
+  responses served straight from the filesystem handle.
 - **`startup.sh`** — repo-relative (`cd "$(dirname "$0")"`), no `/workspace`.
 
 Deploy-artifact gate, added on `bot/t_c2096f2c` (stacked on `bot/t_431f55a7`,
@@ -278,10 +281,16 @@ PR #2):
 
 - **`scripts/check-deploy-artifact.mjs`** — `npm run check:deploy [-- --out <dir>]`
   (default report dir `artifacts/deploy-artifact`; `VERCEL_OUTPUT_DIR` points it
-  at another build output). 18 deterministic assertions on `.vercel/output`,
+  at another build output). 23 deterministic assertions on `.vercel/output`,
   with no external network call and no dev server:
   - `config.json` parses; routes carry `{handle:"filesystem"}` and the
     `/(.*)` → `/__server` dest route after it;
+  - `vercel_config_security_headers` — `vercel.json` declares the baseline
+    security header set (`X-Content-Type-Options: nosniff`,
+    `Referrer-Policy: strict-origin-when-cross-origin`,
+    `X-Frame-Options: SAMEORIGIN`,
+    `Permissions-Policy: camera=(), microphone=(), geolocation=(self)`) — the
+    same values the Nitro middleware emits;
   - the Cesium version resolves from `node_modules/cesium/package.json`
     (`cesium_version_resolved`, 1.145.0 on this checkout) and the bundle lives
     under that pinned directory: `static/cesium/<version>/Cesium.js` (≥ 1 MB),
@@ -306,11 +315,25 @@ PR #2):
     versioned base URL;
     `GET /api/geocode` (no `q`) → 400 JSON; `POST /api/geocode` → 405 JSON;
     `GET /api/firms` keyless → 200 JSON `keyRequired: true`;
+  - `GET /`, `GET /manifest.webmanifest`, `/api/firms` and `/api/geocode` (400)
+    all carry the four baseline security headers;
   - after those requests nothing was written to the checkout (`.gev-cache/`,
     `gev/.gev-logs/`) or the deployment tree, and the `VERCEL=1` cache root
     resolves outside the checkout.
   Prints a compact PASS/FAIL list (`[check:deploy] PASS <name> — detail`), exits
   non-zero listing every failed assertion, writes `<out>/report.json`.
+- **Baseline security response headers (CoS review cycle 4, card t_2f72b3c2)** —
+  `server/middleware/00-security-headers.ts` wraps every Nitro response and
+  sets `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin`,
+  `X-Frame-Options: SAMEORIGIN` and
+  `Permissions-Policy: camera=(), microphone=(), geolocation=(self)`. The `00-`
+  prefix matters: Nitro registers middleware in filename order and this one
+  must run before `pwa-chrome.ts` (short-circuits `/manifest.webmanifest`) and
+  `gev-api.ts` (answers `/api/*` itself). No `script-src` CSP yet — Cesium,
+  Google Fonts and external tile origins need a deliberate policy.
+  `scripts/security-headers.test.mjs` (3 tests) pins the middleware literal,
+  `vercel.json` and the filename ordering without needing a build.
 - **CI** — `.github/workflows/ci.yml` runs `npm run check:deploy` immediately
   after `npm run build` on `main` pushes and PRs, so a regression in
   `gev/vite.config.js`, `vercel.json` or the Nitro config fails CI instead of
@@ -329,6 +352,24 @@ Verified (1 Jan 2027, this checkout; built function served by `srvx` with
 | `npm run test:api` vs built function (`:8090`, `VERCEL=1`) | **14/14 pass** — OpenSky 9.7K states, adsb.lol 70, CelesTrak stations 11 TLEs, launches 28, Overpass 1 element, geocode "Tokyo, Japan", AIS 758 Digitraffic rows live, FIRMS `no_key` keyless state, TomTom `hasKey:false`, terrain 200, debug-log 204; **no writes to repo `.gev-cache`** (cache landed in `os.tmpdir()/gev-cache`) |
 | `npm run test:browser` vs built function (`:8090`, `VERCEL=1`) | **13/13 pass** — desktop + mobile globe render, satellite basemap, keyless search Tokyo, aircraft/satellites/vessels layers, all six CelesTrak groups 200, no overflow, 0 page errors, 0 app console errors, no failed API requests |
 | POST `/api/overpass` on built function | 200 JSON via kumi mirror (headers + body preserved after the adapter fix) |
+
+Re-verified on `bot/t_2f72b3c2` (baseline security headers, 1 Jan 2027, built
+function via `srvx` with `VERCEL=1`): `npm test` 333 tests / 329 pass / 0 fail /
+4 skipped, `npm run typecheck` and `npm run lint` clean, `npm run check:deploy`
+**19/19 pass** (negative proof: empty `VERCEL_OUTPUT_DIR` → 17 named failures;
+middleware renamed to sort last → the 3 short-circuited responses fail),
+`npm run test:browser` **13/13 pass**, and `curl -D-` on `/`,
+`/manifest.webmanifest`, `/api/firms`, `/api/geocode` shows all four security
+headers.
+
+Restacked onto main `585216a` (Cesium version-pin, `/api/wiki`; 1 Jan 2027):
+`npm test` 341 tests / 337 pass / 0 fail / 4 skipped, `npm run typecheck` and
+`npm run lint` clean, `npm run build` pass, `npm run check:deploy` **23/23
+pass** — the 18 checks main carried (including `cesium_immutable_header_route`)
+plus `vercel_config_security_headers` and the four `security_headers_*`
+assertions. `vercel.json` now carries two `headers` rules: `/(.*)` with the
+baseline security set and `/cesium/(.*)` with
+`Cache-Control: public, max-age=31536000, immutable`.
 
 Deploy unblock (Eddy): Vercel → team `kytosyns-projects` → Add New → Project →
 import `Kytosyn/gods-eye-view-grok` (no paid add-ons, no env vars required,
