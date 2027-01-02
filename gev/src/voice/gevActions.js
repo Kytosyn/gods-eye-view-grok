@@ -2344,6 +2344,21 @@ async function flyToRequestedLocation(viewer, args, {
       onStart: managedDeferred ? null : onStart,
     });
     if (destination?.cancelled) return cancelled(query);
+    if (destination?.infoOnly) {
+      // An information hit (an entity with no coordinate, e.g. "OpenAI"): the
+      // camera never moved, so there is no arrival to wait for — return the
+      // answer straight away instead of awaiting a completion that cannot fire.
+      return {
+        ok: true,
+        action: 'fly_to_location',
+        query,
+        label: destination.label || query,
+        infoOnly: true,
+        url: destination.url || null,
+        navigationMode: null,
+        rangeM: rangeM || null,
+      };
+    }
     const response = {
       ok: Boolean(destination),
       action: 'fly_to_location',

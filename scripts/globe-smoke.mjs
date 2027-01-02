@@ -402,6 +402,103 @@ async function main() {
       ...search,
     });
 
+    // Keyless what/who search. Two queries, one invariant: a query the open
+    // search cannot place as a PLACE must still be ANSWERED — never the old
+    // "Location not found" toast.
+    //   - "OpenAI": an entity /api/wiki answers with no coordinate (Wikidata
+    //     Q21708200, lat/lon null). Nominatim also knows the Manhattan office,
+    //     so the live path may answer it as a place and fly there instead.
+    //   - "Riemann hypothesis": a mathematical conjecture the place geocoder
+    //     cannot place, so the /api/wiki fallback decides it — an INFORMATION
+    //     hit: the toast carries the entity label plus the clickable source
+    //     link (`#toast.link`) and the camera does not move.
+    // The check fails if either query says "Location not found", if an
+    // information hit does not render as a link, if it moves the camera, or if
+    // neither query exercised the information-hit branch at all.
+    const searchInfoQuery = async (query) => {
+      const apiCalls = [];
+      const collect = (res) => {
+        const url = res.url();
+        if (url.includes("/api/wiki") || (url.includes("/api/geocode") && !url.includes("/reverse"))) {
+          apiCalls.push(`${res.status()} ${url.replace(/^https?:\/\/[^/]+/, "")}`.slice(0, 200));
+        }
+      };
+      const readCamera = () => page.evaluate(() => {
+        const position = window.__godsEyeView?.viewer?.camera?.positionWC;
+        return position ? [position.x, position.y, position.z] : null;
+      });
+      page.on("response", collect);
+      const cameraBefore = await readCamera();
+      // Drop any toast left over from the previous search so the poll below
+      // cannot read a stale one.
+      await page.evaluate((value) => {
+        const toast = document.getElementById("toast");
+        if (toast) {
+          toast.classList.remove("visible", "link");
+          toast.textContent = "";
+        }
+        const input = document.getElementById("location-search");
+        if (!input) return;
+        input.value = value;
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      }, query);
+      const needle = new RegExp(query.split(/\s+/)[0], "i");
+      let observed = null;
+      try {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          observed = await page.evaluate(() => {
+            const toast = document.getElementById("toast");
+            const text = toast ? toast.textContent.replace(/\s+/g, " ").trim() : "";
+            const readout = document.getElementById("location-mini-city");
+            return {
+              toast: text.slice(0, 200),
+              toastVisible: !!toast && toast.classList.contains("visible"),
+              toastIsLink: !!toast && toast.classList.contains("link"),
+              notFound: /location not found/i.test(text),
+              readout: readout ? readout.innerText.replace(/\s+/g, " ").trim().slice(0, 160) : null,
+            };
+          });
+          if (observed.toastVisible || observed.notFound || needle.test(observed.readout || "")) break;
+          await page.waitForTimeout(500);
+        }
+      } finally {
+        page.off("response", collect);
+      }
+      const cameraAfter = await readCamera();
+      const cameraMovedM = cameraBefore && cameraAfter
+        ? Math.round(Math.hypot(
+          cameraAfter[0] - cameraBefore[0],
+          cameraAfter[1] - cameraBefore[1],
+          cameraAfter[2] - cameraBefore[2],
+        ))
+        : null;
+      return {
+        query,
+        via: apiCalls.some((call) => call.includes("/api/wiki")) ? "wiki-info-hit" : "geocode-place",
+        apiCalls: apiCalls.slice(-4),
+        cameraMovedM,
+        ...observed,
+      };
+    };
+    const answeredSearch = (hit) => {
+      if (hit.notFound) return false;
+      const needle = new RegExp(hit.query.split(/\s+/)[0], "i");
+      if (hit.via === "wiki-info-hit") {
+        return hit.toastVisible && hit.toastIsLink && needle.test(hit.toast)
+          && (hit.cameraMovedM === null || hit.cameraMovedM < 1000);
+      }
+      return needle.test(hit.readout || "") || needle.test(hit.toast || "");
+    };
+    const openaiSearch = await searchInfoQuery("OpenAI");
+    await page.screenshot({ path: join(outDir, "desktop-after-openai-search.png") }).catch(() => {});
+    const conjectureSearch = await searchInfoQuery("Riemann hypothesis");
+    const infoHitExercised = [openaiSearch, conjectureSearch].some((hit) => hit.via === "wiki-info-hit");
+    addCheck(
+      "search.wiki_info",
+      answeredSearch(openaiSearch) && answeredSearch(conjectureSearch) && infoHitExercised,
+      { infoHitExercised, openaiSearch, conjectureSearch },
+    );
+
     // Aircraft + satellites layers.
     const flightToggle = await ensureLayerOn(page, "flights");
     const satToggle = await ensureLayerOn(page, "satellites");

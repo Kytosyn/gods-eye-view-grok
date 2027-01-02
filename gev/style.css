@@ -2204,6 +2204,13 @@ body.ui-clean-view #scene-runtime.active {
   transform: translateX(-50%) translateY(0);
 }
 
+/* An information-hit answer carries a source url: the toast is the in-app link
+   to it, so it accepts clicks while visible. */
+#toast.link {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
 /* ── Aircraft Cockpit View ─────────────────── */
 #cockpit-entry {
   position: fixed;

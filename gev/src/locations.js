@@ -1,7 +1,7 @@
 // @ts-nocheck
 import * as Cesium from 'cesium';
 import { viewportBias, placesNearViewRecovery } from './annotations/annotationResolver.js';
-import { pickWikiFlyTarget } from './data/wikiSearch.js';
+import { pickWikiFlyTarget, pickWikiInfoHit } from './data/wikiSearch.js';
 
 /**
  * Points of Interest per city.
@@ -402,8 +402,16 @@ async function keylessGeocode(viewer, query) {
  * wbsearchentities + P625 coordinates, Wikipedia opensearch + REST summary as
  * the secondary source). Used only when the place geocoder has no hit, so a
  * free-text query that is not a place name ("what is X") still resolves to the
- * public encyclopedic entity and its coordinate. Returns null when no result
- * carries a usable coordinate.
+ * public encyclopedic entity and, when it has one, its coordinate.
+ *
+ * Two kinds of hit come back:
+ *   - a fly target `{ lat, lng, label, provider, attribution }` when some row
+ *     carries a usable coordinate;
+ *   - an information hit `{ infoOnly: true, title, description, label, url,
+ *     provider, attribution }` when the entity exists but has no coordinate
+ *     ("OpenAI" → Q21708200) — the query is answered instead of reported as
+ *     "Location not found".
+ * Returns null only when the proxy has no result with a title at all.
  * @param {string} query
  */
 async function keylessWikiGeocode(query) {
@@ -420,14 +428,28 @@ async function keylessWikiGeocode(query) {
   } catch {
     return null;
   }
+  const provider = data.provider || null;
+  const attribution = data.attribution || null;
   const target = pickWikiFlyTarget(data?.results);
-  if (!target) return null;
+  if (target) {
+    return {
+      lat: target.lat,
+      lng: target.lon,
+      label: target.label,
+      provider,
+      attribution,
+    };
+  }
+  const info = pickWikiInfoHit(data?.results);
+  if (!info) return null;
   return {
-    lat: target.lat,
-    lng: target.lon,
-    label: target.label,
-    provider: data.provider || null,
-    attribution: data.attribution || null,
+    infoOnly: true,
+    title: info.title,
+    description: info.description,
+    label: info.description ? `${info.title} — ${info.description}` : info.title,
+    url: info.url,
+    provider,
+    attribution,
   };
 }
 
@@ -438,7 +460,7 @@ async function keylessWikiGeocode(query) {
  * default; precise landmarks/buildings use close landmark framing.
  */
 export async function searchAndFlyTo(viewer, query, options = {}) {
-  const apiKey = window.__GOOGLE_MAPS_API_KEY__ || import.meta.env.GOOGLE_MAPS_API_KEY;
+  const apiKey = window.__GOOGLE_MAPS_API_KEY__ || import.meta.env?.GOOGLE_MAPS_API_KEY;
 
   const beforeFly = typeof options.beforeFly === 'function' ? options.beforeFly : null;
   const mayFly = () => beforeFly === null || beforeFly() !== false;
@@ -479,10 +501,21 @@ export async function searchAndFlyTo(viewer, query, options = {}) {
       // No place hit: fall back to the keyless encyclopedic search
       // (/api/wiki → Wikidata + Wikipedia) for free-text what/who queries.
       // A result with a coordinate flies there with the existing landmark
-      // framing, labelled "<entity title> — <description>". Only runs on the
+      // framing, labelled "<entity title> — <description>". A result WITHOUT
+      // a coordinate ("OpenAI") is still an answer: it comes back as an
+      // information hit and the camera is never touched. Only runs on the
       // keyless path — a configured Google key never reaches here.
       const wiki = await keylessWikiGeocode(query);
       if (!wiki) return null;
+      if (wiki.infoOnly) {
+        return {
+          label: wiki.label,
+          infoOnly: true,
+          url: wiki.url,
+          provider: wiki.provider,
+          navigationMode: null,
+        };
+      }
       if (!mayFly()) return CANCELLED_SEARCH;
       const wikiDuration = finitePositive(options.duration) || 3.0;
       const range = finitePositive(options.range) || defaultRangeForNavigationMode('precise-place');

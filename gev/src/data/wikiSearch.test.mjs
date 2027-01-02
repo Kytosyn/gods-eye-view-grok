@@ -16,6 +16,7 @@ import {
   normalizeWikipediaOpensearch,
   normalizeWikipediaSummary,
   pickWikiFlyTarget,
+  pickWikiInfoHit,
 } from './wikiSearch.js';
 
 // --- request builders ---
@@ -301,4 +302,64 @@ test('pickWikiFlyTarget rejects null/NaN/string/out-of-range coordinates and emp
 test('WIKI_ATTRIBUTION names both upstream licences', () => {
   assert.match(WIKI_ATTRIBUTION, /Wikidata.*CC0/);
   assert.match(WIKI_ATTRIBUTION, /Wikipedia.*CC BY-SA 4\.0/);
+});
+
+// --- information hits (entities with no coordinate) ---
+
+test('pickWikiInfoHit answers an all-null-coordinate entity (OpenAI) with its url', () => {
+  // Row shape observed from GET /api/wiki?q=OpenAI&limit=5 on 1 Jan 2027:
+  // provider wikidata, five rows, every lat/lon null.
+  const info = pickWikiInfoHit([
+    {
+      id: 'Q21708200',
+      title: 'OpenAI',
+      description: 'American artificial intelligence research organization',
+      url: 'https://www.wikidata.org/wiki/Q21708200',
+      lat: null,
+      lon: null,
+      source: 'wikidata',
+    },
+    {
+      id: 'Q96237091',
+      title: 'OpenAI API',
+      description: 'various AI APIs, products of OpenAI',
+      url: 'https://www.wikidata.org/wiki/Q96237091',
+      lat: null,
+      lon: null,
+      source: 'wikidata',
+    },
+  ]);
+  assert.deepEqual(info, {
+    title: 'OpenAI',
+    description: 'American artificial intelligence research organization',
+    url: 'https://www.wikidata.org/wiki/Q21708200',
+    source: 'wikidata',
+  });
+});
+
+test('pickWikiInfoHit prefers the first titled row, drops a missing description and refuses non-http urls', () => {
+  const info = pickWikiInfoHit([
+    { title: '   ', description: 'no title', url: 'https://example.test/skip', source: 'wikidata' },
+    null,
+    { title: 'Algebra', description: null, url: 'javascript:alert(1)', source: 'wikipedia' },
+    { title: 'Later entity', description: 'never reached', url: 'https://example.test/later', source: 'wikidata' },
+  ]);
+  assert.deepEqual(info, {
+    title: 'Algebra',
+    description: '',
+    url: null,
+    source: 'wikipedia',
+  });
+  assert.deepEqual(pickWikiInfoHit([{ title: 'No url', description: 'x' }]), {
+    title: 'No url',
+    description: 'x',
+    url: null,
+    source: null,
+  });
+});
+
+test('pickWikiInfoHit returns null for empty or title-less input', () => {
+  assert.equal(pickWikiInfoHit(null), null);
+  assert.equal(pickWikiInfoHit([]), null);
+  assert.equal(pickWikiInfoHit([{}, { description: 'only a description' }, 'not-a-row']), null);
 });

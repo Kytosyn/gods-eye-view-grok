@@ -270,3 +270,33 @@ export function pickWikiFlyTarget(results) {
   }
   return null;
 }
+
+/**
+ * Client decision helper: first result that carries a title, as an
+ * INFORMATION hit — the answer to a what/who query whose entity has no
+ * coordinate ("OpenAI" → Q21708200, lat/lon null). Coordinates are ignored on
+ * purpose: pickWikiFlyTarget owns the fly-to decision, this owns the answer.
+ * `url` is kept only when it is an http(s) link (it is handed to the UI to
+ * open), `description` is '' when the row has none. Returns null when no row
+ * has a usable title. Pure — unit-tested without Cesium.
+ *
+ * @param {Array<{title?:string, description?:string|null, url?:string|null, source?:string|null}>} results
+ * @returns {{title:string, description:string, url:string|null, source:string|null}|null}
+ */
+export function pickWikiInfoHit(results) {
+  if (!Array.isArray(results)) return null;
+  for (const row of results) {
+    if (!row || typeof row !== 'object') continue;
+    const title = cleanText(row.title, MAX_TITLE_LENGTH);
+    if (!title) continue;
+    const description = cleanText(row.description, MAX_DESCRIPTION_LENGTH) || '';
+    const rawUrl = typeof row.url === 'string' ? row.url.trim() : '';
+    return {
+      title,
+      description,
+      url: /^https?:\/\//i.test(rawUrl) ? rawUrl : null,
+      source: cleanText(row.source, 40),
+    };
+  }
+  return null;
+}
