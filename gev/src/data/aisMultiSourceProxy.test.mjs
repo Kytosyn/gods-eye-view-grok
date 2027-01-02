@@ -180,7 +180,11 @@ test('Open Waters configured + Open Waters unreachable still serves Digitraffic 
     assert.match(ow.attribution, /Open Waters AIS \(https:\/\/openwaters\.io\/ais\/\)/);
     assert.match(ow.attribution, /NLOD/);
     assert.match(ow.attribution, /CC BY 4\.0/);
-    assert.match(payload.attribution, /Open Waters AIS/);
+    assert.match(payload.attribution, /Fintraffic Digitraffic open AIS data \(CC BY 4\.0\)/);
+    // Combined attribution credits only contributing sources: the unreachable
+    // Open Waters entry keeps its credit in sources[] but is not credited in
+    // the combined string.
+    assert.doesNotMatch(payload.attribution, /Open Waters AIS/);
     // No credential leaks into the payload.
     assert.doesNotMatch(res.body, /unit-test-openwaters-token/);
 
@@ -214,6 +218,47 @@ test('Pelyr stays disabled without PELYR_ENABLED and is skipped without a key', 
     assert.ok(pelyrEntry, 'pelyr entry reported when opted in');
     assert.equal(pelyrEntry.status, 'disabled');
     assert.match(pelyrEntry.error, /PELYR_API_KEY is not set/);
+    assert.match(pelyrEntry.attribution, /AIS data from Pelyr \(pelyr\.com\), Pelyr Data Licence 2\.0/);
+    // Disabled Pelyr keeps its own per-source credit but is never credited in
+    // the combined attribution.
+    assert.doesNotMatch(res2.json.attribution, /Pelyr/);
+    assert.doesNotMatch(res2.json.attribution, /Pelyr Data Licence/);
+    assert.doesNotMatch(res2.json.attribution, /BarentsWatch/);
+    assert.match(res2.json.attribution, /Fintraffic Digitraffic open AIS data/);
+    assert.equal(upstreamCalls.some((call) => call.url.includes('pelyr.com')), false);
+  } finally {
+    await h.close();
+    resetEnv();
+  }
+});
+
+test('Pelyr disabled by flag with a key present reports disabled and is never credited in combined attribution', async () => {
+  // Production shape (PELYR_API_KEY set, PELYR_ENABLED unset): the Pelyr entry
+  // is reported as disabled with zero rows, keeps its own required credit in
+  // sources[], and must never appear in the combined `attribution` string.
+  resetEnv();
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = 'not-a-ws-url';
+  process.env.PELYR_API_KEY = 'unit-test-pelyr-key';
+  const h = await startStack();
+  try {
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res.status, 200);
+    const pelyrEntry = res.json.sources.find((entry) => entry.id === 'pelyr');
+    assert.ok(pelyrEntry, 'pelyr entry reported when a key is present');
+    assert.equal(pelyrEntry.status, 'disabled');
+    assert.equal(pelyrEntry.rowCount, 0);
+    assert.match(pelyrEntry.error, /Pelyr is disabled by flag \(PELYR_ENABLED is not 1\)/);
+    assert.match(pelyrEntry.attribution, /AIS data from Pelyr \(pelyr\.com\), Pelyr Data Licence 2\.0/);
+    assert.match(pelyrEntry.attribution, /BarentsWatch/);
+    // Combined attribution credits only the source actually serving.
+    assert.match(res.json.attribution, /Fintraffic Digitraffic open AIS data \(CC BY 4\.0\)/);
+    assert.doesNotMatch(res.json.attribution, /Pelyr/);
+    assert.doesNotMatch(res.json.attribution, /Pelyr Data Licence/);
+    assert.doesNotMatch(res.json.attribution, /BarentsWatch/);
+    assert.doesNotMatch(res.json.attribution, /Open Waters AIS/);
+    // The key is never echoed, and disabled Pelyr is never called.
+    assert.doesNotMatch(res.body, /unit-test-pelyr-key/);
     assert.equal(upstreamCalls.some((call) => call.url.includes('pelyr.com')), false);
   } finally {
     await h.close();
@@ -269,6 +314,11 @@ test('Pelyr enabled merges minimal rows, de-duplicates by MMSI and caches the sn
     assert.match(pelyrEntry.attribution, /AIS data from Pelyr \(pelyr\.com\), Pelyr Data Licence 2\.0/);
     assert.match(pelyrEntry.coverage, /^Viewer 1\.30°N 103\.90°E/);
     assert.match(payload.sourceLabel, /Pelyr AIS/);
+    // A contributing Pelyr source is credited in the combined attribution;
+    // the unreachable Open Waters source is not.
+    assert.match(payload.attribution, /AIS data from Pelyr \(pelyr\.com\), Pelyr Data Licence 2\.0/);
+    assert.match(payload.attribution, /Fintraffic Digitraffic open AIS data/);
+    assert.doesNotMatch(payload.attribution, /Open Waters AIS/);
 
     const pelyrCalls = upstreamCalls.filter((call) => call.url.startsWith('https://api.pelyr.com/v1/vessels'));
     assert.equal(pelyrCalls.length, 1);

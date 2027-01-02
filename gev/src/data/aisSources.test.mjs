@@ -12,7 +12,9 @@ import {
   OPEN_WATERS_SOURCE_LABEL,
   PELYR_MAX_AREA_KM2,
   PELYR_SOURCE_ID,
+  PELYR_SOURCE_LABEL,
   DIGITRAFFIC_SOURCE_ID,
+  DIGITRAFFIC_SOURCE_LABEL,
   OPEN_WATERS_VIEWER_SPAN_DEG,
   buildMultiSourceAisPayload,
   buildStreamSubscription,
@@ -231,7 +233,11 @@ test('buildMultiSourceAisPayload merges sources, annotates rows and never hides 
   assert.match(payload.sourceLabel, /Digitraffic Open AIS/);
   assert.doesNotMatch(JSON.stringify(payload), /AISStream/);
   assert.match(payload.attribution, /Open Waters AIS/);
-  assert.match(payload.attribution, /Pelyr/);
+  assert.match(payload.attribution, /Fintraffic Digitraffic open AIS data \(CC BY 4\.0\)/);
+  // A down source with zero rows is not credited in the combined attribution;
+  // its own sources[] entry still carries its required credit.
+  assert.doesNotMatch(payload.attribution, /Pelyr/);
+  assert.equal(sources.get('pelyr').attribution, 'AIS data from Pelyr (pelyr.com), Pelyr Data Licence 2.0');
 
   // Overlapping MMSIs de-duplicate in the merge.
   const merged = buildMultiSourceAisPayload({
@@ -310,6 +316,74 @@ test('buildMultiSourceAisPayload sourceLabel names only contributing sources (Op
     ],
   });
   assert.equal(live.sourceLabel, 'Open Waters AIS + Digitraffic Open AIS (Baltic Sea)');
+});
+
+test('buildMultiSourceAisPayload attribution credits only contributing sources (disabled Pelyr never credited)', () => {
+  const pelyrCredit = 'AIS data from Pelyr (pelyr.com), Pelyr Data Licence 2.0 (https://pelyr.com/pelyr-data-license); source credits: Fintraffic / digitraffic.fi — CC BY 4.0; BarentsWatch — NLOD; Other Pelyr sources — per Pelyr /v1/sources (CC0 / ODbL where stated)';
+  const owCredit = 'Open Waters AIS (https://openwaters.io/ais/); source credits: Norway NLOD; Finland CC BY 4.0';
+  const dgCredit = 'Fintraffic Digitraffic open AIS data (CC BY 4.0)';
+
+  // Production shape: Pelyr entry reported (key present) but disabled by flag
+  // with zero rows; Open Waters live with rows; Digitraffic live with rows.
+  const payload = buildMultiSourceAisPayload({
+    sources: [
+      { id: OPEN_WATERS_SOURCE_ID, label: OPEN_WATERS_SOURCE_LABEL, status: 'live', attribution: owCredit, rows: [{ mmsi: '525024097', lat: 1.29, lon: 103.85, last_position_epoch: 500 }] },
+      { id: DIGITRAFFIC_SOURCE_ID, label: DIGITRAFFIC_SOURCE_LABEL, status: 'live', attribution: dgCredit, rows: [{ mmsi: '230000001', lat: 60.15, lon: 24.9, last_position_epoch: 400 }] },
+      {
+        id: PELYR_SOURCE_ID, label: PELYR_SOURCE_LABEL, status: 'disabled', attribution: pelyrCredit,
+        error: 'Pelyr is disabled by flag (PELYR_ENABLED is not 1) until licensing is confirmed', rows: [],
+      },
+    ],
+  });
+  assert.equal(payload.attribution, `${owCredit}; ${dgCredit}`);
+  assert.doesNotMatch(payload.attribution, /Pelyr/);
+  assert.doesNotMatch(payload.attribution, /Pelyr Data Licence/);
+  assert.doesNotMatch(payload.attribution, /BarentsWatch/);
+  // The per-source entry keeps its own required credit intact.
+  const pelyrEntry = payload.sources.find((entry) => entry.id === PELYR_SOURCE_ID);
+  assert.equal(pelyrEntry.status, 'disabled');
+  assert.equal(pelyrEntry.rowCount, 0);
+  assert.equal(pelyrEntry.attribution, pelyrCredit);
+
+  // A stale source still carrying rows counts as contributing.
+  const stale = buildMultiSourceAisPayload({
+    sources: [
+      { id: DIGITRAFFIC_SOURCE_ID, label: DIGITRAFFIC_SOURCE_LABEL, status: 'stale', attribution: dgCredit, rows: [{ mmsi: '230000001', lat: 60.15, lon: 24.9 }] },
+      { id: PELYR_SOURCE_ID, label: PELYR_SOURCE_LABEL, status: 'disabled', attribution: pelyrCredit, rows: [] },
+    ],
+  });
+  assert.equal(stale.attribution, dgCredit);
+
+  // When Pelyr actually serves rows its credit is present in the combined string.
+  const pelyrLive = buildMultiSourceAisPayload({
+    sources: [
+      { id: DIGITRAFFIC_SOURCE_ID, label: DIGITRAFFIC_SOURCE_LABEL, status: 'live', attribution: dgCredit, rows: [{ mmsi: '230000001', lat: 60.15, lon: 24.9 }] },
+      { id: PELYR_SOURCE_ID, label: PELYR_SOURCE_LABEL, status: 'live', attribution: pelyrCredit, rows: [{ mmsi: '525024097', lat: 1.29, lon: 103.85 }] },
+    ],
+  });
+  assert.match(pelyrLive.attribution, /AIS data from Pelyr \(pelyr\.com\), Pelyr Data Licence 2\.0/);
+  assert.match(pelyrLive.attribution, /Fintraffic Digitraffic open AIS data/);
+
+  // No source delivering yet: enabled sources may be credited, disabled ones never.
+  const noneDelivering = buildMultiSourceAisPayload({
+    sources: [
+      { id: OPEN_WATERS_SOURCE_ID, label: OPEN_WATERS_SOURCE_LABEL, status: 'missing-key', attribution: owCredit, rows: [] },
+      { id: DIGITRAFFIC_SOURCE_ID, label: DIGITRAFFIC_SOURCE_LABEL, status: 'down', attribution: dgCredit, rows: [] },
+      { id: PELYR_SOURCE_ID, label: PELYR_SOURCE_LABEL, status: 'disabled', attribution: pelyrCredit, rows: [] },
+    ],
+  });
+  assert.equal(noneDelivering.attribution, dgCredit);
+  assert.doesNotMatch(noneDelivering.attribution, /Pelyr/);
+  assert.doesNotMatch(noneDelivering.attribution, /Open Waters AIS/);
+
+  // Every source disabled/unconfigured → no combined credit at all.
+  const allDisabled = buildMultiSourceAisPayload({
+    sources: [
+      { id: OPEN_WATERS_SOURCE_ID, label: OPEN_WATERS_SOURCE_LABEL, status: 'missing-key', attribution: owCredit, rows: [] },
+      { id: PELYR_SOURCE_ID, label: PELYR_SOURCE_LABEL, status: 'disabled', attribution: pelyrCredit, rows: [] },
+    ],
+  });
+  assert.equal(allDisabled.attribution, '');
 });
 
 test('buildMultiSourceAisPayload caps rows at maxRows and sorts newest first', () => {

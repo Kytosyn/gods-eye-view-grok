@@ -445,6 +445,18 @@ export function buildMultiSourceAisPayload({ sources = [], maxRows = 12000, now 
   const contributing = sourceEntries.filter((entry) => entry.rowCount > 0 || entry.status === 'live');
   const labelList = contributing.length ? contributing : (active.length ? active : sourceEntries);
   const sourceLabel = labelList.map((entry) => entry.label).join(' + ') || 'Live AIS';
+  // Combined attribution follows the same honesty rule as the label: credit
+  // only sources that actually contributed to this response (live, or carrying
+  // rows). When no source is delivering yet, fall back to the enabled sources
+  // this deployment can serve (`active`), and never to a disabled or
+  // unconfigured source — a response must not credit a source it is not
+  // serving. Per-source `sources[].attribution` keeps every source's own credit
+  // intact regardless of status.
+  const attributionList = contributing.length ? contributing : active;
+  const attribution = attributionList
+    .map((entry) => entry.attribution)
+    .filter(Boolean)
+    .join('; ');
   const regionsText = sourceEntries
     .filter((entry) => entry.region)
     .map((entry) => `${entry.label}: ${entry.coverage}`)
@@ -460,10 +472,7 @@ export function buildMultiSourceAisPayload({ sources = [], maxRows = 12000, now 
       keyless: false,
       note: null,
     },
-    attribution: sourceEntries
-      .map((entry) => entry.attribution)
-      .filter(Boolean)
-      .join('; '),
+    attribution,
     status,
     error: status === 'live'
       ? null
