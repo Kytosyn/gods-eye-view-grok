@@ -18,7 +18,7 @@ import militaryInstallationsLayer from './data/militaryInstallations.js';
 import militaryAwarenessLayer from './data/militaryAwareness.js';
 import localDataLayers from './data/localLayers.js';
 import { LAYER_STATE_REGISTRY } from './data/layerState.js';
-import { registerDataCredits } from './data/dataCredits.js';
+import { observeCreditAccessibility, registerDataCredits } from './data/dataCredits.js';
 import { SceneDirector } from './scenes/director.js';
 import { initGevVoiceCommands } from './voice/gevRealtime.js';
 import { MapStackController } from './mapStackController.js';
@@ -184,6 +184,9 @@ async function initInternal() {
     // expandable bottom-left credit lightbox (showOnScreen=false), so they never
     // clutter the on-globe line.
     registerDataCredits(viewer);
+    // Label the Cesium ion logo credit link (Cesium renders it without an
+    // accessible name). Runs again on every credit re-render; see dataCredits.js.
+    observeCreditAccessibility(document.getElementById('cesium-credits'));
 
     // Hide Cesium's default globe — Google Photorealistic 3D Tiles provide their own
     // globe at all LODs (street level → orbital). The default globe's 2D imagery

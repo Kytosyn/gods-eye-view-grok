@@ -521,6 +521,104 @@ Acceptance checks:
   decision: `--kyt-btn--secondary` uses `--kyt-border-control`); the GEV skin
   itself stays its own visual language.
 
+### Stage 5 — Polish, shipped in this stage (2 Jan 2027)
+
+- **Mobile 390×844** — `gev/style.css` gained a `@media (max-width: 720px)`
+  polish block, scoped to narrow viewports so desktop sizing is unchanged:
+  - **Touch targets** — every visible control is at least 24×24 CSS px (WCAG
+    2.2 AA 2.5.8): panel collapse / tray toggle / per-layer toggle buttons get
+    a 28px minimum (`data-toggle-btn` 44px wide), the voice tier button 24px,
+    the inline credit links (`#cesium-credits a`, `.cesium-credit-expand-link`)
+    padding to a 24px hit area without changing the rendered line height, and
+    the first-run suppress row 24px. The `#command-dock #control-panel`
+    `.panel-header.dock-tray-toggle` needs the collapsed/non-collapsed selector
+    pair because the base dock rule is more specific than one id.
+  - **HUD legibility** — `.hud-summary-wrap`'s 420px ceiling was wider than the
+    phone and clipped the summary text at the right edge; HUD corner blocks are
+    capped at `calc(100vw - 32px)`, the summary wrap at
+    `min(420px, calc(100vw - 72px))` and long HUD strings wrap.
+  - **Dock voice readouts** were 5.6–7.2px (`0.35–0.45rem`); now 9px.
+- **Accessibility** — `gev/src/data/dataCredits.js` adds `labelCreditLinks` and
+  `observeCreditAccessibility` (wired in `gev/src/main.js` right after
+  `registerDataCredits`): Cesium's ion logo credit link rendered an `<img>` with
+  only a `title` and no accessible name; the link now carries
+  `aria-label="Cesium ion"` (from the image title) and the decorative image
+  `alt=""`, re-applied on every credit re-render. 5 unit tests in
+  `gev/src/data/dataCredits.test.mjs`. The attribution lightbox is Cesium's
+  credit popover styled in `gev/style.css` (470px on desktop, full-screen
+  ≤575px, 12px list, scrollable) and now has a smoke check.
+- **Error states** — no runtime change needed: a failed feed already renders
+  `UNAVAILABLE · <source> · <reason> · retry Ns` (verified live with blocked
+  `/api/opensky` 503 `upstream_unavailable`, `/api/celestrak` unreachable,
+  `/api/launches` HTTP 503, `/api/ais-live` `upstream_unavailable`); keyed
+  layers read `KEY REQUIRED` (FIRMS) / `SIMULATED` (TomTom). Guarded by the new
+  `feed.errorState.honest` smoke check, which interrupts `/api/opensky` with a
+  503 and requires the honest row.
+- **Smoke checks (Stage 5)** — `scripts/globe-smoke.mjs` is **21 checks** (was
+  14): `attribution.esriNotice`, `attribution.lightbox`,
+  `layout.touchTargets.mobile`, `layout.hudWithinViewport.mobile`,
+  `a11y.tinyText.mobile`, `a11y.controlNames.mobile`,
+  `feed.errorState.honest`. Thresholds and verdicts live in the new pure
+  `scripts/polish-rules.mjs` (+ 7 unit tests in `scripts/polish-rules.test.mjs`)
+  so they are tested without a browser.
+- **Bundle / serving on the deployed URL** (https://gods-eye-view-grok.vercel.app):
+  - `GET /` 200, `cache-control: public, max-age=0, must-revalidate`;
+    `/assets/index-*.js` ~108 KB, `/assets/routes-*.js` ~19 KB,
+    `/assets/styles-*.css` ~40 KB — all `public, max-age=31536000, immutable`.
+  - `/cesium/1.145.0/Cesium.js` is **6.02 MB raw** (1.76 MB brotli on the wire —
+    not the ~11.9 MB the acceptance line assumed for an older Cesium build),
+    `content-encoding: br`, `cache-control: public, max-age=31536000, immutable`,
+    `x-vercel-cache: HIT`; `/cesium/1.145.0/Widgets/widgets.css` 200 immutable.
+  - The globe engine chunk is lazy: `main-*.js` (6.16 MB raw / 1.72 MB gzip) is
+    not in the HTML document — `src/components/gods-eye-view.tsx` dynamically
+    imports `gev/src/main.js` via `startGlobeBoot({ loadMain })`.
+  - Local preview trace (cold, software GL): 64 resources, 2.5 MB transfer /
+    8.2 MB decoded, DOMContentLoaded 1.28 s, load 1.86 s, 0 long tasks.
+- **Kytosyn design-system pass** — evaluated, no surface to apply: the tree has
+  no `kytosyn-components.css` copy and zero `kyt-*` classes (the auth gate is
+  off via `app-env.json`); the GEV skin stays its own visual language per the
+  plan, so the v1.2 `--kyt-btn--secondary` / `--kyt-border-control` change has
+  nothing to restyle here.
+- **Verified (2 Jan 2027, this branch + built preview :8095)**:
+
+| Check | Result |
+|---|---|
+| `npm run typecheck` / `npm run lint` | pass (0 errors, 0 warnings) |
+| `npm test` (with `.vercel/output` present) | **457 tests, 453 pass, 0 fail, 4 skipped** (213 scripts incl. 7 polish-rules, 178 gev incl. 5 dataCredits, 66 ts) |
+| `npm run check:deploy` | 19/19 pass |
+| `node scripts/globe-smoke.mjs --url http://127.0.0.1:8095` | **21/21 pass** (14 prior + 7 Stage 5) |
+| `node scripts/api-smoke.mjs --url https://gods-eye-view-grok.vercel.app` | 16/16 pass on production (main `98050ae`) |
+| Attribution lightbox (desktop 1440×900 / mobile 390×844) | opens to 470×576 / full-screen 390×844, 28–30 credit rows, 12px list, includes Esri + OpenSky, closes back to `aria-expanded="false"` |
+| Mobile 390×844 | 0 horizontal overflow, 0 visible controls under 24×24 px (34 visible controls measured with the data panel + HUD open), 0 HUD boxes outside the viewport, 0 visible text under 8px, 0 controls without an accessible name |
+| Blocked `/api/opensky` (503) | flights row reads `UNAVAILABLE · OpenSky Network · upstream_unavailable · retry Ns · worldwide upstream snapshot` |
+
+## Production-readiness summary (Stage 5, 2 Jan 2027)
+
+- **Mandate** — open-source-intelligence globe, public data sources only:
+  live aircraft (OpenSky + adsb.lol regional), military aircraft (adsb.lol),
+  satellites (CelesTrak, bundled TLE fallback), ships/tankers (Fintraffic
+  Digitraffic keyless Baltic + Open Waters keyed via `OPENWATERS_API_TOKEN`,
+  opt-in Pelyr), satellite basemap (Esri keyless), keyless open search
+  (`/api/wiki` Wikidata/Wikipedia + `/api/geocode` Nominatim → Photon →
+  Overpass), public cameras/bike share/radio/launches/earthquakes/fires
+  (keyed KEY REQUIRED when unconfigured). Attribution is complete
+  (`docs/DATA_SOURCES.md`, in-app lightbox, on-globe Esri credit).
+- **Deployed** — https://gods-eye-view-grok.vercel.app (Vercel project
+  `gods-eye-view-grok`, team `kytosyns-projects`, auto-deploy from `main`, no
+  paid add-ons). Production verified 16/16 by `api-smoke`; this branch brings
+  the flows through PR review before merge.
+- **Test gates** — 457 unit tests, 21 browser smoke checks (render, layers,
+  search, attribution, mobile layout/touch/HUD/a11y, honest error state,
+  clean console/network), 19 deploy-artifact checks, CI `verify` job plus the
+  browser job from the open CI PR.
+- **Honest limits** — keyless AIS coverage is the Baltic Sea only (wider
+  regions need `OPENWATERS_API_TOKEN`; the UI says so); NASA FIRMS fires and
+  TomTom traffic need operator keys (UI shows KEY REQUIRED / SIMULATED);
+  OpenSky from Vercel answers via the adsb.lol regional primary; the public
+  Overpass mirror can be slow (first request may 502, retry succeeds); the
+  globe is a deliberately dense desktop-first cockpit — mobile is usable at
+  390×844 but panels stay compact.
+
 ## CoS review-cycle improvements (1 Jan 2027)
 
 ### Cycle 1 — chrome strip, geocode HTTP contract tests, deploy-artifact gate
@@ -670,7 +768,8 @@ matches only this ROADMAP history note.
 10. **Two GEV unit tests not wired into `npm test`**
     (`gev/src/bootCache.test.mjs`, `gev/src/bootDebugBar.test.mjs`).
 11. **Very large single-file sources** (`gev/vite.config.js` 7.7k lines,
-    `gev/style.css` 261 KB): maintenance risk for the polish stage; no
+    `gev/style.css` ~263 KB): maintenance risk carried past the polish stage
+    (Stage 5 added a scoped mobile block rather than splitting the file); no
     functional blocker today.
 
 ## Open decisions for Eddy

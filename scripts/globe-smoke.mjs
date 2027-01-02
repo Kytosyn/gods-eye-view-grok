@@ -10,7 +10,15 @@
  *      the `/api/ais-live` payload and the layer's own count in the UI,
  *   5. open search works with no API keys (`/api/geocode` backing "Tokyo"),
  *   6. desktop 1440×900 and mobile 390×844 both render with no horizontal
- *      overflow, no page errors and no app console errors.
+ *      overflow, no page errors and no app console errors,
+ *   7. attribution: the on-globe Esri notice is visible inside the viewport and
+ *      the "Data attribution" lightbox opens, lists every credit legibly and
+ *      closes again (Stage 5 polish),
+ *   8. mobile 390×844 polish: every visible control is at least 24×24 px, the
+ *      intelligence HUD stays inside the viewport, no visible text is under
+ *      8px, and every visible control has an accessible name,
+ *   9. a blocked aircraft feed surfaces an honest "UNAVAILABLE · <reason>" row
+ *      instead of an empty "never" row.
  *
  * Unlike scripts/browser-smoke.mjs (bound to the `/workspace` sandbox), this
  * script is self-contained in the repo: paths are relative to the checkout and
@@ -27,6 +35,15 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { checkedOutputPath, checkedUrl } from "./browser-guard.mjs";
+import {
+  classifyCreditLightbox,
+  classifyEsriNotice,
+  hasAccessibleName,
+  hudOverflow,
+  isHonestUnavailableState,
+  smallTouchTargets,
+  tinyMobileText,
+} from "./polish-rules.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -288,6 +305,169 @@ async function fetchJson(url) {
   }
 }
 
+/**
+ * Read the attribution surfaces: the on-globe credit line and the
+ * "Data attribution" lightbox (opened, measured, then closed again).
+ */
+async function readAttribution(page) {
+  return page.evaluate(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const container = document.getElementById("cesium-credits");
+    const inner = container?.querySelector(".cesium-widget-credits") || container;
+    const style = inner ? getComputedStyle(inner) : null;
+    const rect = inner ? inner.getBoundingClientRect() : null;
+    const lineText = (container?.innerText || "").replace(/\s+/g, " ").trim();
+    const lineVisible =
+      !!inner &&
+      !!style &&
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      Number(style.opacity) > 0 &&
+      !!rect &&
+      rect.width > 0 &&
+      rect.height > 0;
+    const withinViewport =
+      !!rect &&
+      rect.left >= -1 &&
+      rect.right <= window.innerWidth + 1 &&
+      rect.top >= -1 &&
+      rect.bottom <= window.innerHeight + 1;
+    const link = container?.querySelector(".cesium-credit-expand-link");
+    let lightbox = { visible: false };
+    let closed = false;
+    if (link) {
+      link.click();
+      await wait(600);
+      const lb = document.querySelector(".cesium-credit-lightbox");
+      const overlay = document.querySelector(".cesium-credit-lightbox-overlay");
+      const list = document.querySelector(".cesium-credit-lightbox > ul");
+      const lbRect = lb ? lb.getBoundingClientRect() : null;
+      const overlayStyle = overlay ? getComputedStyle(overlay) : null;
+      const listText = list?.innerText || "";
+      lightbox = {
+        visible:
+          !!overlay &&
+          !!overlayStyle &&
+          overlayStyle.display !== "none" &&
+          overlayStyle.visibility !== "hidden" &&
+          !!lbRect &&
+          lbRect.width >= 200 &&
+          lbRect.height >= 200,
+        items: list ? list.children.length : 0,
+        fontSizePx: list ? parseFloat(getComputedStyle(list).fontSize) : 0,
+        hasEsri: /esri/i.test(listText),
+        hasOpenSky: /opensky/i.test(listText),
+      };
+      const close = document.querySelector(".cesium-credit-lightbox .cesium-credit-lightbox-close");
+      if (close) {
+        close.click();
+        await wait(400);
+        const after = document.querySelector(".cesium-credit-lightbox-overlay");
+        closed = link.getAttribute("aria-expanded") === "false" && (!after || getComputedStyle(after).display === "none");
+      }
+    }
+    return { lineText, lineVisible, withinViewport, linkFound: !!link, lightbox, closed };
+  });
+}
+
+/**
+ * Mobile polish measurements: visible controls (with name fields + box size),
+ * visible leaf text sizes, and HUD boxes after turning the HUD on. The data
+ * panel is expanded first so its per-layer toggles are measured too.
+ */
+async function readMobilePolish(page) {
+  return page.evaluate(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const vw = window.innerWidth;
+    const visible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < vw;
+    };
+    document.getElementById("data-panel")?.classList.remove("collapsed");
+    const hud = document.getElementById("intel-hud");
+    if (hud && !hud.classList.contains("active")) {
+      document.getElementById("hud-toggle")?.click();
+    }
+    await wait(900);
+    const controls = [...document.querySelectorAll("button, a[href], input, select, [role=button], [role=tab], [role=switch], [tabindex='0']")]
+      .filter(visible)
+      .map((el) => {
+        const labelOwner = el.closest("label");
+        // A wrapped input is hit through its <label>; measure the label box.
+        const boxEl = labelOwner && el.tagName === "INPUT" ? labelOwner : el;
+        const rect = boxEl.getBoundingClientRect();
+        const labelledby = el.getAttribute("aria-labelledby") || "";
+        const labelledByText = labelledby
+          ? labelledby
+              .split(/\s+/)
+              .map((id) => document.getElementById(id)?.textContent || "")
+              .join(" ")
+              .trim()
+          : (labelOwner?.textContent || "").trim().slice(0, 80);
+        return {
+          label: el.id || String(el.className || "").slice(0, 40) || el.tagName,
+          w: Math.round(rect.width),
+          h: Math.round(rect.height),
+          ariaLabel: el.getAttribute("aria-label") || "",
+          labelledByText,
+          text: (el.innerText || el.textContent || "").trim().slice(0, 60),
+          title: el.getAttribute("title") || "",
+          imgAlt: el.querySelector("img[alt]")?.getAttribute("alt") || "",
+        };
+      });
+    const leaves = [...document.querySelectorAll("body *")]
+      .filter((el) => el.children.length === 0 && (el.textContent || "").trim().length > 0 && visible(el))
+      .map((el) => ({
+        label: el.id || String(el.className || "").slice(0, 30) || el.tagName,
+        fs: parseFloat(getComputedStyle(el).fontSize),
+        text: (el.textContent || "").trim().slice(0, 30),
+      }));
+    const hudActive = !!hud?.classList.contains("active");
+    const hudBoxes = hudActive
+      ? [...hud.querySelectorAll("*")]
+          .filter(visible)
+          .map((el) => {
+            const rect = el.getBoundingClientRect();
+            return { cls: String(el.className || "").slice(0, 40), left: Math.round(rect.left), right: Math.round(rect.right) };
+          })
+      : [];
+    return { vw, hudActive, controls, leaves, hudBoxes };
+  });
+}
+
+/**
+ * Block `/api/opensky` in the browser and read the flights layer row: a feed
+ * outage must surface as an honest UNAVAILABLE row with a reason. This page is
+ * deliberately isolated from the clean-console sink — the failed upstream is
+ * the point of the check.
+ */
+async function readBlockedFeedRow(browser, baseUrl, outDir) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const page = await context.newPage();
+  await page.route("**/api/opensky**", (route) =>
+    route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "upstream_unavailable", degraded: true, retryAfterSeconds: 30 }),
+    }),
+  );
+  await page.goto(baseUrl + "/", { waitUntil: "domcontentloaded", timeout: 60000 });
+  await page
+    .waitForFunction(() => !!document.querySelector("#cesiumContainer canvas"), { timeout: 60000 })
+    .catch(() => null);
+  await page.waitForTimeout(8000);
+  const toggle = await ensureLayerOn(page, "flights");
+  const row = await pollLayer(page, "flights", (r) => isHonestUnavailableState(r.meta), {
+    attempts: 6,
+    intervalMs: 2500,
+  });
+  await page.screenshot({ path: join(outDir, "blocked-feed-flights.png") }).catch(() => {});
+  await context.close();
+  return { toggle, ...row };
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.error) {
@@ -428,6 +608,22 @@ async function main() {
       !!sats.row && sats.settled && (parseCount(sats.row.count) ?? 0) > 0,
       sats.row,
     );
+    // Attribution (Stage 5): the on-globe Esri notice must be visible inside
+    // the viewport, and the "Data attribution" lightbox must open, list every
+    // registered credit at a readable size, and close again.
+    const attribution = await readAttribution(page);
+    const esriNotice = classifyEsriNotice({
+      text: attribution.lineText,
+      visible: attribution.lineVisible,
+      withinViewport: attribution.withinViewport,
+    });
+    addCheck("attribution.esriNotice", esriNotice.ok, esriNotice);
+    const lightbox = {
+      ...classifyCreditLightbox(attribution.lightbox),
+      linkFound: attribution.linkFound,
+      closed: attribution.closed,
+    };
+    addCheck("attribution.lightbox", lightbox.ok && attribution.closed, lightbox);
     await page.screenshot({ path: join(outDir, "desktop-layers-on.png") }).catch(() => {});
     await desktop.context.close();
 
@@ -515,7 +711,40 @@ async function main() {
       mobile.state.scrollWidth <= mobile.state.clientWidth + 1,
       { scrollWidth: mobile.state.scrollWidth, clientWidth: mobile.state.clientWidth },
     );
+    // Mobile polish (Stage 5): touch targets, HUD inside the viewport, legible
+    // text, accessible names — measured with the data panel and HUD open.
+    const polish = await readMobilePolish(mobile.page);
+    const tooSmall = smallTouchTargets(polish.controls);
+    addCheck("layout.touchTargets.mobile", polish.controls.length >= 15 && tooSmall.length === 0, {
+      visibleControls: polish.controls.length,
+      tooSmall: tooSmall.slice(0, 12),
+    });
+    const hudOutside = polish.hudActive ? hudOverflow(polish.hudBoxes, polish.vw) : [];
+    addCheck("layout.hudWithinViewport.mobile", polish.hudActive && hudOutside.length === 0, {
+      hudActive: polish.hudActive,
+      hudBoxes: polish.hudBoxes.length,
+      outside: hudOutside.slice(0, 12),
+    });
+    const tinyText = tinyMobileText(polish.leaves);
+    addCheck("a11y.tinyText.mobile", tinyText.length === 0, {
+      leaves: polish.leaves.length,
+      tooSmall: tinyText.slice(0, 12),
+    });
+    const unnamed = polish.controls.filter((c) => !hasAccessibleName(c)).map((c) => c.label);
+    addCheck("a11y.controlNames.mobile", unnamed.length === 0, {
+      visibleControls: polish.controls.length,
+      unnamed: unnamed.slice(0, 12),
+    });
     await mobile.context.close();
+
+    // Error state (Stage 5): a blocked aircraft feed must surface an honest
+    // UNAVAILABLE row with a reason, not an empty "never" row.
+    const blockedFeed = await readBlockedFeedRow(browser, baseUrl, outDir);
+    addCheck(
+      "feed.errorState.honest",
+      !!blockedFeed.row && blockedFeed.settled && isHonestUnavailableState(blockedFeed.row.meta),
+      blockedFeed,
+    );
   } catch (err) {
     fatal = String(err?.stack || err).slice(0, 1500);
   } finally {
