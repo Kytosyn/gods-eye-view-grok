@@ -33,6 +33,14 @@ and [`DATA_SOURCES.md`](DATA_SOURCES.md) for every upstream and its licence.
 | `public/` | Static assets: icons, `og.jpg` share card, 3D models (`public/models`, attribution in its README), `robots.txt` |
 | `migrations/` | Optional local database migrations (Postgres/PGLite is not required to run the globe) |
 
+**Auth scaffold (disabled).** `src/lib/auth/`, `src/lib/app-data/` and
+`migrations/auth/` carry an inherited Grok App Builder federated sign-in /
+connector bridge (`AUTH_ISSUER`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`).
+Sign-in is off (`VITE_AUTH_ENABLED=false`) and every path fails closed, so
+nothing in the built site renders or requests it; the code is kept rather than
+deleted because removing it would change nothing deployed — God's Eye View runs
+as a public site.
+
 ## Host shell ↔ globe app split
 
 1. `src/routes/index.tsx` renders `src/components/gods-eye-view.tsx`.
