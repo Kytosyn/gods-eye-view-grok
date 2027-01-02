@@ -13,6 +13,11 @@ degrades honestly when unkeyed (a labelled unavailable state in the UI, never a
 silent failure). Proxies live in `gev/vite.config.js` and are served in
 production through `server/middleware/gev-api.ts` + `gev/connect-adapter.mjs`.
 
+`scripts/docs-consistency.test.mjs` (part of `npm test`) fails when a
+`DATA_CREDITS` key is missing from the tables below, when a relative link or
+`#anchor` in `README.md` / `docs/*.md` breaks, or when the README advertises a
+retired env var.
+
 ## Live sources
 
 | Credit key | Layer | Source / upstream | Licence | Required attribution | Key |
@@ -20,7 +25,7 @@ production through `server/middleware/gev-api.ts` + `gev/connect-adapter.mjs`.
 | Esri on-screen notice (not in `DATA_CREDITS`) | Satellite basemap (default) | Esri World Imagery — `services.arcgisonline.com/…/World_Imagery/MapServer` | Esri terms | Powered by Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community (rendered as the required on-screen notice) | no |
 | `opensky` | Civil aircraft, flight tracks | OpenSky Network — `opensky-network.org/api/states/all`, `/tracks/all` via `/api/opensky`, `/api/opensky-track` | OpenSky Network terms (non-commercial) | Flights: OpenSky Network — Schäfer et al., “Bringing Up OpenSky”, IPSN 2014 · opensky-network.org | optional (`OPENSKY_CLIENT_ID`/`OPENSKY_CLIENT_SECRET`) |
 | `adsblol` | Military aircraft, aircraft traces, bounded regional flight fallback | adsb.lol — `api.adsb.lol/v2/mil`, `/v2/lat/…`, `adsb.lol/data/traces/…` via `/api/adsblol/mil`, `/api/adsblol/trace` | ODbL 1.0 | adsb.lol (ODbL 1.0) | no |
-| `openwaters` | Live vessels, viewer region (AIS) | Open Waters AIS — `wss://ais.openwaters.io/v0/stream` via `/api/ais-live` (one shared connection, bounded region ≤400 sq deg, default Singapore) | Open Waters AIS free personal plan (**personal / non-commercial use only**); source credits: Norway NLOD, Finland CC BY 4.0, volunteer data CC0/ODbL | Open Waters AIS (https://openwaters.io/ais/); source credits: Norway NLOD, Finland CC BY 4.0 (Fintraffic Digitraffic), volunteer data CC0/ODbL | optional (`OPENWATERS_API_TOKEN`) |
+| `openwaters` | Live vessels, viewer region (AIS) | Open Waters AIS — `wss://ais.openwaters.io/v0/stream` via `/api/ais-live` (one shared connection, bounded region ≤400 sq deg, default region 1.0–1.6°N, 103.5–104.3°E) | Open Waters AIS free personal plan (**personal / non-commercial use only**); source credits: Norway NLOD, Finland CC BY 4.0, volunteer data CC0/ODbL | Open Waters AIS (https://openwaters.io/ais/); source credits: Norway NLOD, Finland CC BY 4.0 (Fintraffic Digitraffic), volunteer data CC0/ODbL | optional (`OPENWATERS_API_TOKEN`) |
 | `digitraffic` | Live vessels / tankers, Baltic Sea (AIS) | Fintraffic Digitraffic — `meri.digitraffic.fi/api/ais/v1/locations` + `/vessels` via `/api/ais-live` (always on, alone when no keyed source is configured) | CC BY 4.0 | Fintraffic Digitraffic (open AIS data, CC BY 4.0) | no |
 | `pelyr` | Live vessels, viewer region (AIS, **disabled by default**) | Pelyr OPEN-AIS — `GET https://api.pelyr.com/v1/vessels` (one box ≤3.5M km², ≤1,000 vessels, 2 req/min cached 30 s) and `wss://stream.pelyr.com/v1/stream` via `/api/ais-live` | **Pelyr Data Licence 2.0** — non-commercial on Free; no re-publication as a file/feed/API, no relaying, no bulk extraction | AIS data from Pelyr (pelyr.com), Pelyr Data Licence 2.0; source credits per Pelyr `/v1/sources` (Fintraffic CC BY 4.0, BarentsWatch NLOD) | optional (`PELYR_API_KEY`, plus `PELYR_ENABLED=1` opt-in — browser sign-up required) |
 | `celestrak` | Satellites (TLEs) | CelesTrak — `celestrak.org/NORAD/elements/gp.php` via `/api/celestrak` | CelesTrak public TLEs | Satellites (TLEs): CelesTrak (celestrak.org), Dr. T.S. Kelso | no |
@@ -39,7 +44,7 @@ production through `server/middleware/gev-api.ts` + `gev/connect-adapter.mjs`.
 | `austin-cctv` | CCTV cameras and frames (Austin, TX) | `cctv.austinmobility.io`, `data.austintexas.gov` via `/api/cctv` | City of Austin open data | CCTV cameras & frames: City of Austin, TX — data.austintexas.gov | no |
 | `caltrans-cctv` | CCTV cameras and frames (California) | `cwwp2.dot.ca.gov` via `/api/cctv` | Caltrans open data | CCTV cameras & frames (California): Caltrans — cwwp2.dot.ca.gov | no |
 | `tfl-cctv` | CCTV cameras and frames (London) | `api.tfl.gov.uk`, `jamcams.tfl.gov.uk` via `/api/cctv` | TfL Open Data; OS data © Crown copyright | Powered by TfL Open Data. Contains OS data © Crown copyright and database rights. | no |
-| `google-streetview` | Street View camera fallback | `maps.googleapis.com/maps/api/streetview` via `/api/cctv/frame` | Google Maps Platform terms | Google | optional (`GOOGLE_MAPS_API_KEY`) |
+| `google-streetview` (not in `DATA_CREDITS`; Google attribution is rendered with the imagery) | Street View camera fallback | `maps.googleapis.com/maps/api/streetview` via `/api/cctv/frame` | Google Maps Platform terms | Google | optional (`GOOGLE_MAPS_API_KEY`) |
 | `gbfs` | Bike-share availability | GBFS operator feeds via `/api/gbfs` | Operator terms | Bikeshare availability: GBFS operator feeds (e.g. Austin BCycle) | no |
 | `radio-browser` | Internet-radio station directory | Radio Browser mirrors (`all.api.radio-browser.info`, `de1`/`de2`/`nl1`) via `/api/radio` | Public domain directory; audio delivered by each broadcaster | Internet-radio station directory: Radio Browser | no |
 | `reearth-terrain` | Terrain heights | `terrain.reearth.land/heights.json` via `/api/terrain/heights` | Re:Earth / Mapterhorn CC BY 4.0 / EGM2008 (NGA) | Terrain (keyless globe stacks): Re:Earth Terrain / Mapterhorn (CC BY 4.0) / EGM2008 (NGA) | no |
@@ -80,8 +85,8 @@ The proxies are designed to stay inside each upstream's public limits:
 - **Open Waters AIS** — free personal plan: 2 streams, 50 messages/second,
   subscription area up to 400 sq deg (~20 by 20 degrees). In the long-lived
   dev/preview server the proxy keeps ONE shared stream, follows the viewer's
-  region (bounds sent as `lat`/`lon`, clamped to the limit; bounded Singapore
-  default when absent), sends an identifying User-Agent (`GodsEyeView/0.1
+  region (bounds sent as `lat`/`lon`, clamped to the limit; bounded default
+  region 1.0–1.6°N, 103.5–104.3°E when absent), sends an identifying User-Agent (`GodsEyeView/0.1
   (ais-proxy; +repo)`), re-subscribes on the same socket when the viewer moves
   (throttled 30 s) and closes the socket after 120 s without requests. On
   Vercel serverless (`VERCEL=1`) each cache-miss request opens ONE stream,
@@ -117,8 +122,10 @@ never written to.
 
 ## Licence summary
 
-- **Code:** MIT — upstream God's Eye View by Bilawal Sidhu (`gev/LICENSE`);
-  root `LICENSE` adds a Kytosyn Technologies portion notice (PR #17).
+- **Code:** MIT — upstream God's Eye View by Bilawal Sidhu (`gev/LICENSE`).
+  A repository root `LICENSE` (same MIT text plus a Kytosyn Technologies
+  portion notice and a third-party-data note) is carried in PR #17 and not
+  yet on `main`; until it merges, `gev/LICENSE` is the MIT text of record.
 - **Data:** each source keeps its own licence as listed above. ODbL 1.0 data
   requires the OpenStreetMap attribution; CC BY-SA 4.0 (Wikipedia) and CC BY
   4.0 sources require attribution and share-alike where stated; TeleGeography
