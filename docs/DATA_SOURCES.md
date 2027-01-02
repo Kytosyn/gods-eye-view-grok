@@ -85,12 +85,20 @@ The proxies are designed to stay inside each upstream's public limits:
   (ais-proxy; +repo)`), re-subscribes on the same socket when the viewer moves
   (throttled 30 s) and closes the socket after 120 s without requests. On
   Vercel serverless (`VERCEL=1`) each cache-miss request opens ONE stream,
-  waits a bounded 4 s for the first vessel messages (1.2 s settle after the
+  waits a bounded 7 s for the first vessel messages (1.2 s settle after the
   first message, 60-vessel early exit), terminates the stream to free the slot,
-  and caches the snapshot 20 s; a failed collection cools down 30 s instead of
-  re-streaming per request. Rows older than 30 min are dropped. The `ws`
-  transport is bundled into the function (`noExternals` in `vite.config.ts`),
-  so the deployment never depends on repo `node_modules`.
+  and caches the snapshot 20 s. If the stream drops for a transport reason
+  before any vessel arrives, the collection retries ONCE inside the same wait
+  budget (old socket terminated first, so the 2-stream free-plan limit is never
+  exceeded); a collection that still fails cools down 30 s instead of
+  re-streaming per request and serves the warm instance's last good snapshot
+  as `stale` with its true age until it expires (30 min). Each collection logs
+  one structured line (`outcome`, `endedBy` = `target`/`settle`/`deadline`/
+  `status:<watchdog>`, `attempts`, `rows`, `waitedMs`) plus rolling counters,
+  and the Open Waters source entry in `/api/ais-live` carries the same
+  per-request `collection` diagnostics. Rows older than 30 min are dropped. The
+  `ws` transport is bundled into the function (`noExternals` in
+  `vite.config.ts`), so the deployment never depends on repo `node_modules`.
 - **Pelyr** — free plan: 2 streams, 10 boxes / 3.5M km², 2 REST requests/min,
   1,000 vessels per response. The proxy uses REST only (`GET /v1/vessels`,
   one clamped viewer box, `max=1000`), caches the snapshot 30 s, shares

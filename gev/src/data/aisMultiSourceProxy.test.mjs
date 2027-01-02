@@ -117,6 +117,8 @@ function resetEnv() {
   delete process.env.OPENWATERS_INITIAL_SETTLE_MS;
   delete process.env.OPENWATERS_SERVERLESS_CACHE_MS;
   delete process.env.OPENWATERS_SERVERLESS_RETRY_MS;
+  delete process.env.OPENWATERS_SERVERLESS_RETRY_MIN_MS;
+  delete process.env.OPENWATERS_SERVERLESS_RETRY_DELAY_MS;
   process.env.GEV_CACHE_DIR = TEST_CACHE_DIR;
   viteConfig._resetAisLiveStateForTest();
   upstreamCalls = [];
@@ -484,6 +486,259 @@ test('serverless (Vercel) Open Waters failure cools down instead of re-streaming
     assert.match(ow2.error, /Invalid URL|unavailable/i);
   } finally {
     await h.close();
+    resetEnv();
+  }
+});
+
+/** Scripted Open Waters stand-in: per-connection plan decides close vs send. */
+async function startScriptedOpenWaters(plan) {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((resolve, reject) => {
+    wss.once('listening', resolve);
+    wss.once('error', reject);
+  });
+  const { port } = wss.address();
+  const connections = [];
+  let openCount = 0;
+  let peakOpen = 0;
+  let index = 0;
+  wss.on('connection', (socket, req) => {
+    const connectionIndex = index;
+    index += 1;
+    const record = { index: connectionIndex, headers: req.headers || {}, socket, open: true, subscriptions: 0 };
+    connections.push(record);
+    openCount += 1;
+    peakOpen = Math.max(peakOpen, openCount);
+    socket.on('close', () => {
+      if (record.open) {
+        record.open = false;
+        openCount -= 1;
+      }
+    });
+    socket.on('error', () => {});
+    socket.on('message', (data) => {
+      record.subscriptions += 1;
+      let frame = null;
+      try { frame = JSON.parse(String(data)); } catch { return; }
+      const step = (typeof plan === 'function' ? plan(connectionIndex, frame) : plan[connectionIndex]) || {};
+      if (step.close) {
+        socket.close(step.close.code ?? 1011, step.close.reason ?? 'server closed');
+        return;
+      }
+      if (step.silent) return;
+      const box = frame?.BoundingBoxes?.[0];
+      const lat = box ? (box[0][0] + box[1][0]) / 2 : 1.29;
+      const lon = box ? (box[0][1] + box[1][1]) / 2 : 103.85;
+      const send = () => {
+        if (socket.readyState !== 1) return;
+        const timeUtc = new Date().toISOString();
+        for (const [mmsi, offset] of [[525024097, 0.01], [525024098, -0.01]]) {
+          socket.send(JSON.stringify({
+            MessageType: 'PositionReport',
+            MetaData: {
+              MMSI: mmsi,
+              ShipName: `MOCK ${mmsi}`,
+              latitude: lat + offset,
+              longitude: lon,
+              time_utc: timeUtc,
+            },
+            Message: { PositionReport: { Sog: 10.5, Cog: 95, TrueHeading: 95 } },
+          }));
+        }
+      };
+      if (step.delayMs > 0) setTimeout(send, step.delayMs);
+      else send();
+    });
+  });
+  return {
+    port,
+    url: `ws://127.0.0.1:${port}`,
+    connections,
+    get openCount() { return openCount; },
+    get peakOpen() { return peakOpen; },
+    async close() {
+      for (const record of connections) {
+        try {
+          record.socket.terminate();
+        } catch { /* already gone */ }
+      }
+      await new Promise((resolve) => wss.close(() => resolve()));
+    },
+  };
+}
+
+test('serverless retries once when the stream closes before delivering vessels', async () => {
+  resetEnv();
+  // First connection is dropped right after the subscription (the prod-mode
+  // miss: instant close, no rows); the second serves vessels.
+  const ow = await startScriptedOpenWaters([
+    { close: { code: 1011, reason: 'upstream dropped the stream' } },
+    {},
+  ]);
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = ow.url;
+  process.env.OPENWATERS_INITIAL_SETTLE_MS = '150';
+  process.env.OPENWATERS_INITIAL_WAIT_MS = '4000';
+  process.env.OPENWATERS_SERVERLESS_CACHE_MS = '60000';
+  const h = await startStack();
+  try {
+    const startedAt = Date.now();
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const elapsed = Date.now() - startedAt;
+    assert.equal(res.status, 200);
+    const owEntry = res.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(owEntry.status, 'live');
+    assert.equal(owEntry.rowCount, 2);
+    assert.equal(owEntry.error, null);
+    assert.equal(owEntry.collection.attempts, 2, 'one empty wait must trigger exactly one retry');
+    assert.equal(owEntry.collection.servedFrom, 'stream');
+    assert.equal(owEntry.collection.rows, 2);
+    assert.ok(['settle', 'target'].includes(owEntry.collection.endedBy), `endedBy ${owEntry.collection.endedBy}`);
+    assert.ok(elapsed < 3500, `single retry should stay inside the budget, took ${elapsed}ms`);
+    assert.equal(ow.connections.length, 2, 'retry opens one new stream');
+    assert.ok(ow.connections[1].subscriptions >= 1, 'retry re-subscribes with the same region');
+    // Free plan allows 2 streams per account: never hold two at once.
+    assert.ok(ow.peakOpen <= 1, `concurrent streams peaked at ${ow.peakOpen}`);
+    for (let i = 0; i < 20 && ow.openCount > 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(ow.openCount, 0, 'collection must still release the stream slot');
+    assert.doesNotMatch(res.body, /unit-test-openwaters-token/);
+  } finally {
+    await h.close();
+    await ow.close();
+    resetEnv();
+  }
+});
+
+test('serverless retries at most once, reports the close reason, then cools down', async () => {
+  resetEnv();
+  const ow = await startScriptedOpenWaters([
+    { close: { code: 1008, reason: 'stream limit exceeded' } },
+    { close: { code: 1008, reason: 'stream limit exceeded' } },
+    { close: { code: 1008, reason: 'stream limit exceeded' } },
+  ]);
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = ow.url;
+  process.env.OPENWATERS_INITIAL_WAIT_MS = '4000';
+  process.env.OPENWATERS_SERVERLESS_RETRY_MS = '60000';
+  const h = await startStack();
+  try {
+    const startedAt = Date.now();
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const firstMs = Date.now() - startedAt;
+    assert.equal(res.status, 200);
+    const owEntry = res.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.notEqual(owEntry.status, 'live');
+    assert.equal(owEntry.rowCount, 0);
+    assert.match(owEntry.error, /websocket closed/i);
+    assert.match(owEntry.error, /code 1008/);
+    assert.match(owEntry.error, /stream limit exceeded/);
+    assert.equal(owEntry.collection.attempts, 2, 'retry is bounded to one');
+    assert.equal(owEntry.collection.servedFrom, 'none');
+    assert.equal(ow.connections.length, 2);
+    assert.ok(ow.peakOpen <= 1, `concurrent streams peaked at ${ow.peakOpen}`);
+    assert.ok(firstMs < 3000, `two instant closes + retry delay should answer quickly, took ${firstMs}ms`);
+    assert.equal(res.json.sourceLabel, 'Digitraffic Open AIS (Baltic Sea)');
+
+    // Cooldown: the next request inside the 60 s window opens no stream.
+    const secondStart = Date.now();
+    const res2 = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res2.status, 200);
+    assert.ok(Date.now() - secondStart < 500, 'cooldown reply must be immediate');
+    assert.equal(ow.connections.length, 2, 'cooldown must not open another stream');
+    const ow2 = res2.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.notEqual(ow2.status, 'live');
+    assert.equal(ow2.rowCount, 0);
+    assert.equal(ow2.collection.coolingDown, true);
+  } finally {
+    await h.close();
+    await ow.close();
+    resetEnv();
+  }
+});
+
+test('serverless serves the warm snapshot stale with its true age when a fresh collection fails', async () => {
+  resetEnv();
+  const ow = await startScriptedOpenWaters([
+    {}, // collection 1 succeeds
+    { close: { code: 1011, reason: 'upstream dropped the stream' } },
+    { close: { code: 1011, reason: 'upstream dropped the stream' } },
+    { close: { code: 1011, reason: 'upstream dropped the stream' } },
+  ]);
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = ow.url;
+  process.env.OPENWATERS_INITIAL_SETTLE_MS = '150';
+  process.env.OPENWATERS_INITIAL_WAIT_MS = '3000';
+  process.env.OPENWATERS_SERVERLESS_CACHE_MS = '100';
+  process.env.OPENWATERS_SERVERLESS_RETRY_MS = '60000';
+  const h = await startStack();
+  try {
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res.status, 200);
+    const live = res.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(live.status, 'live');
+    assert.equal(live.rowCount, 2);
+    assert.equal(ow.connections.length, 1);
+
+    // Let the 100 ms snapshot cache expire, then force a re-collection that fails.
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    const res2 = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res2.status, 200);
+    const stale = res2.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(stale.status, 'stale', 'failed refresh keeps the warm snapshot honestly labelled stale');
+    assert.equal(stale.rowCount, 2);
+    assert.match(stale.error, /Open Waters collection failed/);
+    assert.match(stale.error, /serving Open Waters snapshot from \d+(ms|s) ago/);
+    assert.ok(stale.silentForMs >= 150, `snapshot age must be reported, got ${stale.silentForMs}`);
+    assert.equal(stale.collection.servedFrom, 'stale-cache');
+    assert.equal(stale.collection.attempts, 2, 'the failed refresh retried once');
+    assert.equal(stale.collection.snapshotRows, 2);
+    assert.ok(stale.collection.snapshotAgeMs >= 150);
+    // The stale rows still reach the browser and keep their source label.
+    const owRows = res2.json.rows.filter((row) => row.source === 'openwaters');
+    assert.equal(owRows.length, 2);
+    assert.match(res2.json.sourceLabel, /Open Waters AIS/);
+    assert.equal(ow.connections.length, 3, 'one successful + one failed collection with one retry');
+
+    // Third request inside the cooldown reuses the stale snapshot, no new stream.
+    const res3 = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    const stale3 = res3.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(stale3.status, 'stale');
+    assert.equal(stale3.rowCount, 2);
+    assert.equal(ow.connections.length, 3, 'cooldown must not open another stream');
+  } finally {
+    await h.close();
+    await ow.close();
+    resetEnv();
+  }
+});
+
+test('serverless default wait tolerates a first message slower than the old 4 s cap', async () => {
+  resetEnv();
+  const ow = await startScriptedOpenWaters([{ delayMs: 4200 }]);
+  process.env.VERCEL = '1';
+  process.env.OPENWATERS_API_TOKEN = 'unit-test-openwaters-token';
+  process.env.OPENWATERS_URL = ow.url;
+  process.env.OPENWATERS_INITIAL_SETTLE_MS = '150';
+  // OPENWATERS_INITIAL_WAIT_MS deliberately unset: exercises the shipped 7 s default.
+  const h = await startStack();
+  try {
+    const res = await h.request('/api/ais-live?maxRows=50&lat=1.29&lon=103.85');
+    assert.equal(res.status, 200);
+    const owEntry = res.json.sources.find((entry) => entry.id === 'openwaters');
+    assert.equal(owEntry.status, 'live');
+    assert.equal(owEntry.rowCount, 2);
+    assert.ok(owEntry.collection.firstRowMs >= 4000, `first row at ${owEntry.collection.firstRowMs}ms`);
+    assert.equal(owEntry.collection.attempts, 1);
+    assert.equal(owEntry.collection.servedFrom, 'stream');
+    assert.equal(ow.connections.length, 1, 'a slow but successful stream must not be retried');
+  } finally {
+    await h.close();
+    await ow.close();
     resetEnv();
   }
 });

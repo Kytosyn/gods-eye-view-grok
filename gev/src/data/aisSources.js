@@ -430,6 +430,10 @@ export function buildMultiSourceAisPayload({ sources = [], maxRows = 12000, now 
       nextAttemptAt: source.nextAttemptAt ?? null,
       staleAfterMs: source.staleAfterMs ?? null,
       watchdog: source.watchdog || null,
+      // Optional collection diagnostics (serverless Open Waters): how the wait
+      // ended, how many stream attempts ran and whether rows came from a
+      // stream, the cache or a stale snapshot.
+      ...(source.collection ? { collection: source.collection } : {}),
     });
   }
 
