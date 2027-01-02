@@ -84,7 +84,8 @@ Shipped in this stage (keyless-first, public data only):
   `locations.js::searchAndFlyTo` (view-biased), `annotationResolver.js::
   geocodePlace` and the voice geocode/reverse helpers in `gevActions.js` — all
   fall back to `/api/geocode` only when no Google key is configured. Added
-  `geocode-osm` + updated `aisstream` attribution entries in `dataCredits.js`.
+  `geocode-osm` + updated AIS attribution entries (`openwaters`, `digitraffic`,
+  `pelyr`) in `dataCredits.js`.
 - **Keyless vessel / tanker tracking** — `gev/src/data/digitrafficAis.js` +
   `/api/ais-live` now serves Fintraffic Digitraffic open AIS (Baltic Sea,
   CC BY 4.0, no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same
@@ -144,9 +145,10 @@ Acceptance checks:
   absent. Add a `/api/geocode` proxy over Nominatim (already used for regional
   brief) with Overpass/Photon fallback, used when no Google key is present.
 - **Vessel / tanker tracking (mandate item)** works on the public deployment:
-  either a keyless public AIS feed, or AISStream with an operator-provided key
-  and an honest "vessel feed not configured" state in the UI. Currently the
-  layer is entirely dark keyless (503 `missing-key`).
+  multi-source AIS — keyless Digitraffic (Baltic Sea, always on), Open Waters
+  AIS for the viewer's region when `OPENWATERS_API_TOKEN` is configured (free
+  personal plan, bounded to 400 sq deg), and Pelyr (opt-in via `PELYR_ENABLED=1`).
+  One failing source never takes the others down.
 - Active fires (NASA FIRMS) either keyed by operator or visibly marked
   unavailable keyless — no silent failure.
 - Product chrome is the product's own: no sandbox branding injector, no
@@ -431,6 +433,65 @@ Acceptance checks:
   `npm run build`) — config routes, Cesium bundle ≥ 20 MiB, SSR entrypoint, and
   the `GET /` + `/api/geocode` + `/api/firms` contract on the booted function
   with no runtime writes to the checkout or deployment tree.
+- Every keyless upstream proxy mount is rate limited (CoS review cycle 2,
+  card `t_ad7a76e6`) — see the table below.
+
+#### Keyless proxy rate limits (card `t_ad7a76e6`)
+
+`gev/src/data/keylessProxyGuard.js` holds `KEYLESS_PROXY_LIMITS` and
+`guardKeylessProxy(mount, req, res, limiter)` (re-exported from
+`gev/vite.config.js`), built on the same `makeRateLimiter` as the geocode /
+Overpass / route proxies. Each mount is a fixed 60 s window: `max` requests per
+viewer, `globalMax` across all viewers so one host cannot starve the rest. The
+bucket key is `clientKey(req)` (`gev/src/data/proxyHttp.js`), which is
+deployment-aware: on a deployed Vercel function (`VERCEL` set) it is the client
+IP the platform writes at the edge — `x-vercel-forwarded-for`, then
+`x-real-ip`, both overwritten by Vercel at its edge so a client cannot supply
+them — because the socket peer there is the shared Vercel edge address for
+every viewer, not the viewer. Everywhere else (Vite dev/preview, tests) the
+socket peer address is the key, exactly as before, and `x-forwarded-for` is
+never read (generic client-supplied header, and its left-most entry is
+whatever the caller sent). With no usable platform header on Vercel the key
+falls back to the socket address rather than a shared constant. Over-limit →
+HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`
+(the `/api/geocode` shape); under-limit behaviour and cache headers
+(`X-OpenSky-Cache`, `x-tle-cache`, `X-ADS-B-Cache`, `X-GEV-Cache`) are
+unchanged. On Vercel all invocations share the project's egress IPs, so these
+limits protect the upstream quotas (OpenSky anonymous credits, CelesTrak GP
+update window, adsb.lol, Digitraffic AIS, Re:Earth, GBFS, CCTV, Launch Library
+2) for every viewer.
+
+| Mount | Per viewer / 60 s | Global / 60 s | Upstream |
+|---|---|---|---|
+| `/api/opensky` | 60 | 180 | OpenSky `/states/all` (proxy credit governor still applies) |
+| `/api/celestrak` | 60 | 300 | CelesTrak `gp.php` (6 h cache; update window respected) |
+| `/api/launches` | 60 | 180 | Launch Library 2 |
+| `/api/adsblol/mil` | 60 | 180 | adsb.lol `/v2/mil` |
+| `/api/adsbdb` | 60 | 180 | adsbdb.com callsign/aircraft lookups |
+| `/api/ais-live` | 60 | 180 | multi-source AIS: Open Waters (viewer region) + Digitraffic (Baltic, keyless) + Pelyr (opt-in) |
+| `/api/terrain/heights` | 120 | 400 | Re:Earth point-height lookups |
+| `/api/gbfs` | 60 | 180 | allowlisted GBFS feeds |
+| `/api/cctv` | 60 | 180 | Caltrans / Austin / TfL camera sources + frames |
+| `/api/opensky-track` | 60 | 180 | OpenSky `/tracks/all` (same credit bucket as `/api/opensky`) |
+| `/api/adsblol/trace` | 60 | 180 | adsb.lol trace (same upstream as `/api/adsblol/mil`) |
+
+The two track-backfill mounts are not in the original 9-mount ask but hit the
+same credit-limited upstreams, so they carry the same limits rather than being
+a bypass. CelesTrak is 60/min rather than the suggested 120/min (globalMax 300
+keeps the suggested 5:1 ratio): a cold browser load fetches the six groups once
+and the proxy caches them for 6 h, so 60/min is still generous, and it keeps
+the 65-request acceptance loop (`seq 1 65`) tripping 429 at request 61. Tests:
+`gev/src/data/keylessProxyGuard.test.mjs` (18 deterministic
+tests — table, guard 429 shape, `globalMax` backstop, HTTP-level proof
+against the real collected handlers for `/api/opensky`, `/api/celestrak`,
+`/api/ais-live` plus every other listed mount, and the deployment-aware key:
+`VERCEL=1` puts two viewers with different `x-real-ip` in different buckets
+(viewer A's 61st → 429, viewer B still 200), gives 70 distinct viewers 70
+buckets on one peer socket, keeps a viewer rotating `x-forwarded-for` in one
+bucket, and leaves `VERCEL` unset identical to the socket-key behaviour).
+Still unthrottled and out of this table: `/api/radio`
+(radio-browser.info directory) and `/api/tomtom` (keyless, already under its
+own daily budget governor).
 
 ### Stage 4 — Docs
 
@@ -530,23 +591,60 @@ source is rarely reached live on the running server; its path is covered by the
 unit tests. Wikipedia opensearch descriptions are often empty, so the REST
 summary supplies them for the top 3 rows.
 
+### Cycle 4 — auth de-platforming, card t_890dbbc4
+
+The auth layer no longer carries the upstream platform's live-preview broker
+scaffold; the public tree is neutral and fail-closed:
+
+- **Removed** `src/lib/auth/preview.ts` (committed live-preview OAuth client
+  secret and client id, the default issuer and the sandbox host allowlist) and
+  every default that referenced it. The tree carries no secret, token or
+  credential string. Note: the removed preview secret is still in older git
+  history — revoke/rotate that preview client upstream if it is still live.
+- **Fail-closed auth**: sign-in is configured only when `VITE_AUTH_ENABLED=true`
+  **and** the deployer supplies `AUTH_ISSUER`, `AUTH_CLIENT_ID` and
+  `AUTH_CLIENT_SECRET`. Missing any one leaves auth off (dev user, or
+  fail-closed reject when `DATABASE_URL` is set). Predicate lives in
+  `src/lib/auth/config.ts` and is mirrored by `scripts/check-auth-invariant.mjs`.
+  The host sandbox allowlist and the sandbox-hostname client branch are gone;
+  the dynamic baseURL trusts loopback hosts only, and the popup/bearer flow is
+  keyed off being in an iframe instead of a hostname.
+- **Neutral names**: providers are `google` / `x` (`AUTH_PROVIDERS`), session and
+  bearer cookies/keys are `__Host-app-auth.*` / `app-auth.*`, the popup message
+  source is `app-auth-popup`, the gate provider is `gate` and its account issuer
+  is the resolved gate issuer or `AUTH_ISSUER` (no hardcoded platform issuer).
+- **Build flag moved**: `app-env.json` (`{"VITE_AUTH_ENABLED":"false"}`) now sits
+  at the repo root; the `.grok/` directory is no longer tracked and the
+  `.gitignore` exception for it is gone.
+- **Gate**: `scripts/brand-check.mjs` (`findPlatformMentions`) scans the repo
+  outside `docs/` and attribution files for the removed platform auth tokens;
+  `scripts/brand-check.test.mjs` asserts zero hits and unit-tests the scanner.
+
+Verified (1 Jan 2027, card t_890dbbc4): `npm run typecheck`, `npm run lint`,
+`npm run build`, `npm run check:deploy` (18/18) and `npm test` (352 tests, 348
+pass, 4 skipped, 0 fail; build present so `built-chrome` ran 2/2) all pass;
+`git grep -nE 'grok\.com|auth\.grok\.me|grok-sandbox|grok_preview|grok-auth|GROK_AUTH'`
+matches only this ROADMAP history note.
+
 ## Current gaps (as of 2027-01-01)
 
-1. **No README, no docs/, no root LICENSE, no CI.** `gev/LICENSE` is the only
-   licence text; code comments cite `docs/DATA_SOURCES.md`,
-   `docs/pre-ship-audit-2026-07-01.md` and others that are not in this repo.
-2. **`npm test` fails on a clean clone (16/195).** Failures are all tests that
-   expect sandbox-only files not committed here: `.grok/app-env.json`,
-   `.grok/skills/og/references`, and template/agent-doc checks
-   (`scripts/*.test.mjs`). Tests also pin template-shipped behaviour this app
-   has replaced.
+1. **Docs (CoS review cycle 7, card `t_1c391c47`).** Root `README.md`,
+   `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` added; stale `docs/*.md`
+   pointers in code comments removed. Root `LICENSE` is in PR #17; CI
+   (`.github/workflows/ci.yml`) is in the repo. `docs/superpowers/…` and
+   `docs/plans/…` design-note paths cited in a few comments are upstream design
+   notes and are not shipped in this repo.
+2. ~~**`npm test` fails on a clean clone (16/195).**~~ **Fixed in Stage 2** —
+   green on a clean clone: 338 tests, 332 pass, 0 fail, 6 skipped before a
+   build (4 after `npm run build`).
 3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
    (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
    geocode and voice reverse-geocode fall back to it when no Google key is set.
 4. ~~**Vessel / tanker tracking is dark keyless.**~~ **Fixed in Stage 1** —
    `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea) keyless
-   and keeps AISStream when `AISSTREAM_API_KEY` is set. Coverage is
-   Baltic-only keyless; global coverage still needs the AISStream key.
+   and now aggregates Open Waters AIS (viewer region, `OPENWATERS_API_TOKEN`)
+   and opt-in Pelyr on top of it. Keyless coverage stays Baltic-only; the Open
+   Waters free plan is a bounded region (≤400 sq deg, default Singapore).
 5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
    `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
    console error.

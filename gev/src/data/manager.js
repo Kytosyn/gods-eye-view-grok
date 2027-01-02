@@ -73,7 +73,13 @@ function refreshFailureFromStats(stats, label) {
 export function layerFeedState(stats = {}) {
   const state = stats || {};
   const status = typeof state.status === 'string' ? state.status.toLowerCase() : '';
-  const source = `${state.source || ''} ${state.coverage || ''}`;
+  // `coverage` may arrive as a plain string, a `{ note }` object (AIS keyless
+  // payload) or a separate `coverageNote` string; never let an object stringify
+  // into `[object Object]` here.
+  const coverageText = typeof state.coverage === 'string'
+    ? state.coverage
+    : (typeof state.coverage?.note === 'string' ? state.coverage.note : '');
+  const source = `${state.source || ''} ${coverageText || state.coverageNote || ''}`;
   const hasExplicitFallback = typeof state.fallback === 'boolean';
   const hasPriorData = Number(state.count) > 0 || Boolean(state.lastUpdate);
   const presentedError = state.error || state.lastError || state.managerRefreshError;
@@ -2213,6 +2219,19 @@ export class DataLayerManager {
     const feedState = layerFeedState(stats);
     const stateLabel = FEED_STATE_LABELS[feedState];
     const source = stats.source || layer.source;
+    // Honest coverage boundary (keyless AIS Baltic Sea only). `coverageNote` is
+    // the standing short note; `coverageNotice` is the view-aware message that
+    // explains an empty layer outside the covered extent. Plain strings only.
+    const coverageText = typeof stats.coverage === 'string'
+      ? stats.coverage.trim()
+      : (typeof stats.coverage?.note === 'string' ? stats.coverage.note.trim() : '');
+    const coverageNote = typeof stats.coverageNote === 'string' && stats.coverageNote.trim()
+      ? stats.coverageNote.trim()
+      : coverageText;
+    const coverageNotice = typeof stats.coverageNotice === 'string' && stats.coverageNotice.trim()
+      ? stats.coverageNotice.trim()
+      : coverageNote;
+    const coverageSuffix = coverageNotice ? ` · ${coverageNotice}` : '';
     const lifecycleState = layer.lifecycleState || (layer.enabled ? 'enabled' : 'disabled');
     if (lifecycleState === 'enabling' || lifecycleState === 'disabling') {
       return `${lifecycleState.toUpperCase()} · ${source}`;
@@ -2223,9 +2242,9 @@ export class DataLayerManager {
     const presentedError = stats.error || stats.lastError || stats.managerRefreshError;
     if (presentedError) {
       if (typeof stats.retryInSec === 'number' && stats.retryInSec > 0) {
-        return `${stateLabel} · ${source} · ${presentedError} · retry ${stats.retryInSec}s`;
+        return `${stateLabel} · ${source} · ${presentedError} · retry ${stats.retryInSec}s${coverageSuffix}`;
       }
-      return `${stateLabel} · ${source} · ${presentedError}`;
+      return `${stateLabel} · ${source} · ${presentedError}${coverageSuffix}`;
     }
     const ago = stats.lastUpdate ? this._timeAgo(stats.lastUpdate) : 'never';
     if (stats.loading) {
@@ -2237,19 +2256,24 @@ export class DataLayerManager {
     if (feedState === 'fallback') {
       const detail = typeof stats.loadingLabel === 'string' && stats.loadingLabel.trim()
         ? stats.loadingLabel.trim()
-        : (stats.coverage || ago);
+        : (coverageNote || ago);
       return `${stateLabel} · ${source} · ${detail}`;
+    }
+    // Empty layer outside the covered extent: say why instead of a bare zero
+    // count / "just now".
+    if (stats.coverageOutOfExtent === true && coverageNotice) {
+      return `${stateLabel} · ${source} · ${coverageNotice}`;
     }
     if (feedState === 'stale') {
       const retry = typeof stats.retryInSec === 'number' && stats.retryInSec > 0
         ? ` · retrying in ${stats.retryInSec}s`
         : '';
-      return `${stateLabel} · ${source} · ${ago}${retry}`;
+      return `${stateLabel} · ${source} · ${ago}${retry}${coverageSuffix}`;
     }
     if (typeof stats.loadingLabel === 'string' && stats.loadingLabel.trim()) {
-      return `${source} · ${stats.loadingLabel.trim()}`;
+      return `${source} · ${stats.loadingLabel.trim()}${coverageSuffix}`;
     }
-    return `${source} · ${ago}`;
+    return `${source} · ${ago}${coverageSuffix}`;
   }
 
   _syncToggleButton(button, layer) {
@@ -2272,6 +2296,16 @@ export class DataLayerManager {
       ? layer.lifecycleState.toUpperCase()
       : (uncertain ? 'UNCERTAIN' : (layer.enabled ? FEED_STATE_LABELS[feedState] : 'OFF'));
     button.setAttribute('aria-label', `${layer.name}: ${button.textContent}`);
+    // Coverage-boundary title (e.g. keyless AIS "Baltic Sea only · global AIS
+    // needs AISSTREAM_API_KEY") so a hover on the feed chip states the limit.
+    const coverageNotice = typeof layer.stats?.coverageNotice === 'string' && layer.stats.coverageNotice.trim()
+      ? layer.stats.coverageNotice.trim()
+      : '';
+    if (coverageNotice) {
+      button.setAttribute('title', `${layer.name} · ${coverageNotice}`);
+    } else {
+      button.removeAttribute('title');
+    }
   }
 
   _formatCount(n) {

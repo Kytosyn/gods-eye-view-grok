@@ -27,8 +27,8 @@
  * favicon, PWA icons and title for a plain utility that keeps the generic
  * placeholder card — where no card is the expected verdict rather than a failure.
  */
-import { existsSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { OG_SITE_REL_PATH, readOgSite, siteHasCustomCard } from "./pwa-chrome-shared.mjs";
 
@@ -187,6 +187,99 @@ export function parseBrandCheckArgs(argv) {
     }
   }
   return { game, placeholderOk, root };
+}
+
+// ── Public-tree hygiene: the platform's auth scaffold must never come back ───
+// The repo is public and self-hosted; the removed platform hostnames, preview
+// client id, auth cookie/session keys and env var names must not appear in any
+// tracked file outside docs/attribution history notes.
+//
+// The pattern is ASSEMBLED FROM FRAGMENTS on purpose: a literal copy of those
+// tokens in this file would trip the repo's own grep gate and be reported by
+// this scanner. Do not "simplify" it back into a literal.
+export const FORBIDDEN_PLATFORM_MENTION = new RegExp(
+  [
+    "grok" + "\\." + "com",
+    "auth" + "\\." + "grok" + "\\." + "me",
+    "grok" + "-sandbox",
+    "grok" + "_preview",
+    "grok" + "-auth",
+    "GROK" + "_AUTH",
+  ].join("|"),
+);
+
+const SCAN_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".vercel",
+  ".tanstack",
+  ".gev-cache",
+  ".gev-logs",
+  "dist",
+  "artifacts",
+  "screenshots",
+  "coverage",
+]);
+const SCAN_SKIP_REL_DIRS = ["public/cesium"];
+const SCAN_BINARY_EXT =
+  /\.(png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|wasm|zip|gz|pdf|mp3|mp4|webm|bin|glb)$/i;
+const SCAN_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Docs and attribution files keep their history notes; source files do not. */
+export function isPlatformMentionExempt(relPath) {
+  const rel = relPath.split(sep).join("/");
+  if (rel.startsWith("docs/")) return true;
+  const base = rel.slice(rel.lastIndexOf("/") + 1);
+  return /^(README|LICENSE|LICENCE|COPYING|NOTICE|CHANGELOG|ROADMAP)(\.|$)/i.test(base);
+}
+
+/**
+ * Every line in `root` (excluding build output, dependencies, binaries and
+ * docs/attribution) that mentions the removed platform auth scaffold.
+ */
+export function findPlatformMentions(root) {
+  const hits = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const abs = join(dir, entry.name);
+      const rel = relative(root, abs).split(sep).join("/");
+      if (entry.isDirectory()) {
+        const skippedRel = SCAN_SKIP_REL_DIRS.some((p) => rel === p || rel.startsWith(`${p}/`));
+        if (!SCAN_SKIP_DIRS.has(entry.name) && !skippedRel) walk(abs);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (isPlatformMentionExempt(rel) || SCAN_BINARY_EXT.test(entry.name)) continue;
+      let size;
+      try {
+        size = statSync(abs).size;
+      } catch {
+        continue;
+      }
+      if (size > SCAN_MAX_BYTES) continue;
+      let text;
+      try {
+        text = readFileSync(abs, "utf8");
+      } catch {
+        continue;
+      }
+      if (text.includes("\u0000")) continue;
+      const lines = text.split("\n");
+      for (let i = 0; i < lines.length; i += 1) {
+        if (FORBIDDEN_PLATFORM_MENTION.test(lines[i])) {
+          hits.push({ file: rel, line: i + 1, text: lines[i].trim().slice(0, 200) });
+        }
+      }
+    }
+  };
+  walk(root);
+  return hits;
 }
 
 function isBrandWarning(message) {

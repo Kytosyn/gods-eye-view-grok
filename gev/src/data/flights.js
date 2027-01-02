@@ -4119,16 +4119,30 @@ const flightsLayer = {
       if (!response.ok) {
         console.warn(`[Data:Flights] API returned ${response.status}`);
         _backoff = true;
-        _retryAt = nowMs + ERROR_BACKOFF_INTERVAL;
         let detail = '';
+        let bodyDegraded = false;
         try {
           const body = await response.json();
           updateSignal.throwIfAborted();
           detail = typeof body?.error === 'string' ? body.error.trim() : '';
+          bodyDegraded = body?.degraded === true;
         } catch {
           detail = '';
         }
-        _lastError = detail || `OpenSky HTTP ${response.status}`;
+        // The proxy labels an upstream outage honestly (503 {degraded:true} +
+        // Retry-After). Surface that reason in the layer chip and honour its
+        // retry window instead of a generic HTTP error string.
+        const retryAfterSec = Number(response.headers.get('retry-after'));
+        const retryDelayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 60_000)
+          : ERROR_BACKOFF_INTERVAL;
+        _retryAt = nowMs + retryDelayMs;
+        const upstreamUnavailable = bodyDegraded
+          || _toLowerText(response.headers.get('x-flight-degraded')) === 'upstream-unavailable';
+        _lastError = detail
+          || (upstreamUnavailable
+            ? 'Aircraft upstream unavailable (OpenSky Network and adsb.lol fallback)'
+            : `OpenSky HTTP ${response.status}`);
         return;
       }
 

@@ -45,6 +45,12 @@ import {
 import { filterTrailing24h, parseFirmsCsv } from './src/data/firmsCsv.js';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+// Statically imported so Nitro traces and bundles it into the deployed
+// serverless function: Vercel's /var/task layout contains only the function
+// directory, so a runtime-only createRequire('ws') found nothing there and the
+// Open Waters AIS source reported "unsupported". noExternals: ["ws"] in
+// vite.config.ts inlines the package into the function chunk.
+import NodeWebSocket from 'ws';
 import { normalizeRadioCountryInput } from './src/data/radioCountry.js';
 import {
   normalizeRegionalArticles,
@@ -52,6 +58,15 @@ import {
   normalizeRegionalWeather,
 } from './src/data/regionalBrief.js';
 import { normalizeAdsbLolPointResponse } from './src/data/adsbLolFallback.js';
+import {
+  adsbLolPointTarget,
+  coverageLabelForBbox,
+  coverageLabelForTarget,
+  filterStatesToBbox,
+  openSkyStatesUrl,
+  preferRegionalSource,
+  resolveOpenSkyRegion,
+} from './src/data/openskyRegion.js';
 import {
   OVERPASS_UPSTREAMS,
   clampInt,
@@ -75,6 +90,15 @@ export {
   readResponseTextCapped,
   requiredFiniteQueryNumber,
 };
+// Keyless proxy rate-limit table + guard live in src/data/keylessProxyGuard.js
+// so tests can import them without booting Vite; re-exported here because this
+// is the module that wires them onto the /api mounts.
+export { KEYLESS_PROXY_LIMITS, guardKeylessProxy };
+import {
+  KEYLESS_PROXY_LIMITS,
+  guardKeylessProxy,
+  makeKeylessProxyLimiter,
+} from './src/data/keylessProxyGuard.js';
 import {
   DIGITRAFFIC_LOCATIONS_URL,
   DIGITRAFFIC_VESSELS_URL,
@@ -84,8 +108,44 @@ import {
   normalizeDigitrafficAis,
   indexDigitrafficMetadata,
 } from './src/data/digitrafficAis.js';
-import { createAisStreamAdapter, isRecognizedAisEnvelope } from './src/data/aisStreamAdapter.js';
+import { createAisStreamAdapter } from './src/data/aisStreamAdapter.js';
 import { parseSilenceTimeoutEnv } from './src/data/aisWatchdog.js';
+import {
+  OPEN_WATERS_SOURCE_ID,
+  OPEN_WATERS_SOURCE_LABEL,
+  OPEN_WATERS_DEFAULT_REGION,
+  PELYR_SOURCE_ID,
+  DIGITRAFFIC_SOURCE_ID,
+  OPEN_WATERS_MAX_AREA_DEG2,
+  PELYR_MAX_REST_VESSELS,
+  PELYR_REST_MIN_INTERVAL_MS,
+  resolveViewerRegion,
+  regionsEqual,
+  regionContains,
+  regionKey,
+  clampRegion,
+  buildStreamSubscription,
+  buildMultiSourceAisPayload,
+} from './src/data/aisSources.js';
+import {
+  OPEN_WATERS_STREAM_URL,
+  OPEN_WATERS_TOKEN_ENV,
+  OPEN_WATERS_ATTRIBUTION,
+  OPEN_WATERS_SOURCE_CREDITS,
+  AIS_DEFAULT_MESSAGE_TYPES,
+  normalizeAisStreamEnvelope,
+} from './src/data/openWatersAis.js';
+import {
+  PELYR_TOKEN_ENV,
+  PELYR_SOURCE_LABEL,
+  PELYR_ATTRIBUTION,
+  PELYR_REQUIRED_SOURCE_CREDITS,
+  PELYR_DEFAULT_REGION,
+  pelyrStatus,
+  pelyrRestHeaders,
+  pelyrVesselsRequest,
+  normalizePelyrVesselsResponse,
+} from './src/data/pelyrAis.js';
 import { keylessHudSummaryResponse } from './src/hudSummaryResponse.js';
 import { parseEnv as parseDotenvText } from 'node:util';
 import { readEnvironmentSource as readPinokioEnvironmentSource } from './scripts/pinokio-environment.mjs';
@@ -189,6 +249,14 @@ let _openskyTtlMs = OPENSKY_CACHE_MS;
 /** @type {number} Epoch-ms before which no upstream fetch is attempted. */
 let _openskyCooldownUntil = 0;
 /**
+ * Epoch-ms before which the OpenSky primary fetch is skipped after a transport
+ * failure (timeout / network error). Distinct from the 429 credit cooldown:
+ * this one is about wall-clock, so the next request goes straight to the
+ * regional fallback instead of stalling another 4.5 s.
+ * @type {number}
+ */
+let _openskyTransportBackoffUntil = 0;
+/**
  * Picks the cache TTL from the remaining daily credit budget.
  * Client polls every 30 s, so tiers ≤30 s cost the same 480 credits/h; the
  * later tiers stretch the day: >2400 → ~3 h of full freshness, then 30 s
@@ -211,18 +279,32 @@ let _openskyAuthModeWarned = false;
 const OPENSKY_AUTH_MODE_DEFAULT = 'oauth';
 /** Set of valid OPENSKY_AUTH_MODE values. */
 const OPENSKY_AUTH_MODE_SET = new Set(['basic', 'oauth', 'auto', 'anon']);
-/** Regional civilian fallback cache, keyed by a coarse 0.25° view anchor. */
+/** Regional civilian fallback cache, keyed by a coarse 0.25° view anchor + radius. */
 const _adsbLolPointCache = new Map();
 /** Per-anchor single-flight map for concurrent regional fallback requests. */
 const _adsbLolPointInFlight = new Map();
 const ADSBLOL_POINT_CACHE_MS = 12000;
 const ADSBLOL_POINT_CACHE_MAX = 80;
-const ADSBLOL_POINT_RADIUS_NM = 250;
 const ADSBLOL_POINT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 // A 200 response can still contain an old OpenSky snapshot. Past this point
 // the viewport-scoped adsb.lol source is more honest and keeps local motion
 // current instead of coasting a stale worldwide frame indefinitely.
 const OPENSKY_SOURCE_STALE_MS = 120_000;
+// --- OpenSky serverless time budget (card t_6780f410) ----------------------
+// Vercel functions have a hard wall (10 s default; maxDuration is raised in
+// vite.config.ts) and a Vercel→OpenSky fetch has been measured stalling past
+// it: the un-bounded fetch held the function until the platform killed it,
+// which surfaced as an opaque 502 {"error":"OpenSky proxy error"} after 10 s.
+// Bound the primary fetch, leave room for the adsb.lol regional fallback, skip
+// the primary for a cool-down after a transport failure, and answer a labelled
+// 503 `{degraded:true}` when every source is unavailable.
+const OPENSKY_UPSTREAM_URL = 'https://opensky-network.org/api/states/all?extended=1';
+// OpenSky sits behind a CDN that dislikes anonymous clients; every outbound
+// request is identified through outboundIdentity.js `userAgent('opensky-proxy')`.
+// 4.5 s primary + 3 s fallback + response stays inside the 10 s function wall.
+const OPENSKY_UPSTREAM_TIMEOUT_MS = clampInt(process.env.GEV_OPENSKY_TIMEOUT_MS, 200, 9000, 4500);
+const ADSBLOL_POINT_TIMEOUT_MS = clampInt(process.env.GEV_ADSBLOL_FALLBACK_TIMEOUT_MS, 100, 8000, 3000);
+const OPENSKY_TRANSPORT_BACKOFF_MS = clampInt(process.env.GEV_OPENSKY_BACKOFF_MS, 1000, 600_000, 60_000);
 // ---------------------------------------------------------------------------
 // Overpass API proxy constants and cache state
 // ---------------------------------------------------------------------------
@@ -1262,19 +1344,43 @@ const GBFS_ALLOWED_HOSTS = new Set([
 ]);
 
 // ---------------------------------------------------------------------------
-// AISStream live vessel cache state
+// Live AIS stream state (Open Waters AIS, AISStream-compatible WebSocket)
 // ---------------------------------------------------------------------------
-const AISSTREAM_URL = 'wss://stream.aisstream.io/v0/stream';
-const AISSTREAM_DEFAULT_BBOXES = [[[-90, -180], [90, 180]]];
-const AISSTREAM_DEFAULT_MESSAGE_TYPES = [
-  'PositionReport',
-  'StandardClassBPositionReport',
-  'ExtendedClassBPositionReport',
-  'ShipStaticData',
-  'StaticDataReport',
-];
+// Open Waters AIS replaced AISStream as the keyed stream source. The default
+// subscription is a bounded region (Singapore unless the viewer's region is
+// sent), never the whole world, and every subscription is clamped to 400 sq
+// deg / 20 degrees per side (free personal plan).
 const AISSTREAM_CACHE_MAX = 50000;
 const AISSTREAM_STALE_MS = 30 * 60 * 1000;
+/** Close an idle Open Waters stream so a warm serverless instance frees its slot. */
+const OPENWATERS_IDLE_MS = 120_000;
+/** Minimum gap between re-subscriptions when the viewer moves (connection reuse). */
+const OPENWATERS_RESUBSCRIBE_MIN_MS = 30_000;
+/**
+ * Serverless (Vercel) Open Waters collection.
+ *
+ * On Vercel the function instance can be frozen as soon as the response is
+ * sent, so a long-lived stream cannot be relied on. Each cache-miss request
+ * opens ONE stream, waits a bounded time for the first vessel messages, then
+ * terminates it (the free plan allows 2 streams per account — a warm instance
+ * holding one would starve others) and caches the snapshot briefly so follow-up
+ * polls reuse it instead of opening another stream.
+ */
+/** Hard cap on how long one serverless request waits for initial vessels. */
+const OPENWATERS_INITIAL_WAIT_MS = 4_000;
+/** Once a first vessel message arrives, collect for at most this long. */
+const OPENWATERS_INITIAL_SETTLE_MS = 1_200;
+/** Enough vessels to answer without waiting out the settle window. */
+const OPENWATERS_INITIAL_TARGET_ROWS = 60;
+/** How long a successful serverless snapshot is reused before re-collecting. */
+const OPENWATERS_SERVERLESS_CACHE_MS = 20_000;
+/** Cooldown before a failed serverless collection opens another stream. */
+const OPENWATERS_SERVERLESS_RETRY_MS = 30_000;
+/** Poll interval while waiting for the socket's first messages. */
+const OPENWATERS_WAIT_POLL_MS = 50;
+/** Pelyr REST snapshot cache (Free plan: 2 requests/minute → ≥30 s between calls). */
+const PELYR_REST_CACHE_MS = PELYR_REST_MIN_INTERVAL_MS;
+const PELYR_STALE_MS = 10 * 60_000;
 // Per-MMSI recent-path ring buffers (PRD WS-F F3). Float32 lat/lon (~1m
 // precision, fine for 25m thinning) + Uint32 epoch seconds ≈ 12B/sample;
 // 64 samples × 50k MMSIs worst case ≈ 38MB. Tracks exist only while the dev
@@ -1282,10 +1388,10 @@ const AISSTREAM_STALE_MS = 30 * 60 * 1000;
 const AIS_TRACK_SAMPLES = 64;
 const AIS_TRACK_MIN_GAP_SEC = 30;
 const AIS_TRACK_MIN_MOVE_M = 25;
-// Keyless public AIS fallback (Fintraffic Digitraffic, Baltic Sea) — served by
-// /api/ais-live when AISSTREAM_API_KEY is absent so the vessel/tanker layer is
-// never dark keyless. Fresh window is shorter than the client's 60 s poll; the
-// stale window covers a transient upstream outage.
+// Keyless public AIS source (Fintraffic Digitraffic, Baltic Sea) — always
+// served by /api/ais-live, alone when no keyed source is configured and
+// alongside Open Waters / Pelyr when they are. Fresh window is shorter than the
+// client's 60 s poll; the stale window covers a transient upstream outage.
 const DIGITRAFFIC_FRESH_MS = 20_000;
 const DIGITRAFFIC_STALE_MS = 10 * 60_000;
 const DIGITRAFFIC_META_TTL_MS = 6 * 60 * 60_000;
@@ -1296,6 +1402,31 @@ let _digitrafficSnapshot = null;
 let _digitrafficMeta = null;
 /** @type {Promise<{rows: Array<Object>, fetchedAt: number, newestPositionAt: string|null}>|null} */
 let _digitrafficInFlight = null;
+/** Region the single Open Waters upstream stream is currently subscribed to. */
+let _openWatersRegion = null;
+/** Epoch-ms of the last /api/ais-live request that needed the stream (idle teardown). */
+let _openWatersLastRequestAt = 0;
+/** Epoch-ms of the last region change pushed onto the open socket. */
+let _openWatersResubscribedAt = 0;
+/**
+ * Last successful serverless Open Waters snapshot:
+ * `{key, region, rows, entry, fetchedAt, lastMessageAt}`.
+ * @type {{key: string, region: Object, rows: Array<Object>, entry: Object, fetchedAt: number, lastMessageAt: number|null}|null}
+ */
+let _openWatersServerlessCache = null;
+/** Single in-flight serverless collection (one stream per instance at a time). */
+/** @type {{key: string, promise: Promise<Object>}|null} */
+let _openWatersServerlessInFlight = null;
+/** Epoch-ms before which a failed serverless collection will not retry. */
+let _openWatersServerlessBackoffUntil = 0;
+/** Last serverless collection failure: `{status, error}`. @type {{status: string, error: string|null}|null} */
+let _openWatersServerlessLastFailure = null;
+/** @type {{key: string, region: Object, rows: Array<Object>, fetchedAt: number, truncated: boolean}|null} */
+let _pelyrCache = null;
+/** @type {{key: string, promise: Promise<Object>}|null} */
+let _pelyrInFlight = null;
+let _pelyrLastAttemptAt = 0;
+let _pelyrBackoffUntil = 0;
 // Watchdog budgets (policy lives in src/data/aisWatchdog.js). Silence is
 // REPORTED quickly and ACTED ON slowly: a dead feed must read as dead within
 // ~2 min, but recycling the socket is throttled so recovery can never become a
@@ -1539,7 +1670,9 @@ function celestrakProxy() {
   return {
     name: 'celestrak-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/celestrak');
       server.middlewares.use('/api/celestrak', async (req, res) => {
+        if (!guardKeylessProxy('/api/celestrak', req, res, rateLimiter)) return;
         const group = String(req.url || '').replace(/^\//, '').split('?')[0];
         if (!/^[a-z0-9-]+$/i.test(group)) {
           res.writeHead(400, { 'Content-Type': 'text/plain' });
@@ -1676,7 +1809,9 @@ function rocketLaunchesProxy() {
   }
 
   function install(middlewares) {
+    const rateLimiter = makeKeylessProxyLimiter('/api/launches');
     middlewares.use('/api/launches', async (req, res) => {
+      if (!guardKeylessProxy('/api/launches', req, res, rateLimiter)) return;
       if (req.method !== 'GET') {
         send(res, 405, JSON.stringify({ error: 'Method Not Allowed' }), 'NONE');
         return;
@@ -2296,7 +2431,9 @@ function terrainHeightsProxy() {
   return {
     name: 'terrain-heights-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/terrain/heights');
       server.middlewares.use('/api/terrain/heights', async (req, res) => {
+        if (!guardKeylessProxy('/api/terrain/heights', req, res, rateLimiter)) return;
         const send = (status, bodyObj) => {
           if (res.headersSent) return;
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -2430,7 +2567,9 @@ function adsbdbProxy() {
   return {
     name: 'adsbdb-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/adsbdb');
       server.middlewares.use('/api/adsbdb', async (req, res) => {
+        if (!guardKeylessProxy('/api/adsbdb', req, res, rateLimiter)) return;
         await loadOnce();
         const send = (status, obj) => {
           res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -2558,6 +2697,7 @@ export async function fetchOverpassPayload(body, maxResponseBytes = OVERPASS_MAX
       const upstream = await fetchImpl(endpoint, {
         method: 'POST',
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/x-www-form-urlencoded',
           'User-Agent': userAgent('overpass-proxy'),
         },
@@ -2857,21 +2997,27 @@ function overpassProxy() {
   };
 }
 
-export function adsbLolFallbackAnchor(req) {
+/**
+ * Resolve the request's query hint to a region. A `lamin`/`lomin`/`lamax`/`lomax`
+ * bounding box wins (its centre anchors the adsb.lol fallback and the box is
+ * forwarded to OpenSky); otherwise `lat`/`lon` (what the browser's flights
+ * layer sends) anchors a 250 nm regional snapshot; with no hint at all the
+ * app's home view (Austin, TX) is used — never an anchorless request that can
+ * only end in a degraded 503.
+ *
+ * @param {import('http').IncomingMessage} req
+ * @returns {{anchor:{lat:number, lon:number}, bbox:object|null, radiusNm:number, source:string}}
+ */
+function regionForRequest(req) {
   const incoming = new URL(req?.url || '', 'http://localhost');
-  const latitude = requiredFiniteQueryNumber(incoming.searchParams, 'lat');
-  const longitude = requiredFiniteQueryNumber(incoming.searchParams, 'lon');
-  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) return null;
-  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) return null;
-  return { latitude, longitude };
+  return resolveOpenSkyRegion(incoming.searchParams);
 }
 
-async function fetchAdsbLolPointFallback(req) {
-  const anchor = adsbLolFallbackAnchor(req);
-  if (!anchor) return null;
-  const roundedLat = Math.round(anchor.latitude * 4) / 4;
-  const roundedLon = Math.round(anchor.longitude * 4) / 4;
-  const cacheKey = `${roundedLat.toFixed(2)},${roundedLon.toFixed(2)}`;
+async function fetchAdsbLolPointFallback(region) {
+  const target = adsbLolPointTarget(region);
+  const roundedLat = target.lat;
+  const roundedLon = target.lon;
+  const cacheKey = `${roundedLat.toFixed(2)},${roundedLon.toFixed(2)},${target.radiusNm}`;
   const cached = _adsbLolPointCache.get(cacheKey);
   const now = Date.now();
   if (cached && now - cached.cachedAt < ADSBLOL_POINT_CACHE_MS) {
@@ -2880,18 +3026,15 @@ async function fetchAdsbLolPointFallback(req) {
 
   const request = coalesceProxyRequest(_adsbLolPointInFlight, cacheKey, async () => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    const timeoutId = setTimeout(() => controller.abort(), ADSBLOL_POINT_TIMEOUT_MS);
     try {
-      const upstream = await fetch(
-        `https://api.adsb.lol/v2/lat/${roundedLat}/lon/${roundedLon}/dist/${ADSBLOL_POINT_RADIUS_NM}`,
-        {
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': userAgent('adsblol-regional-fallback'),
-          },
-          signal: controller.signal,
+      const upstream = await fetch(target.url, {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': userAgent('adsblol-regional-fallback'),
         },
-      );
+        signal: controller.signal,
+      });
       if (!upstream.ok) throw new Error(`upstream HTTP ${upstream.status}`);
       const payload = await readResponseJsonCapped(upstream, ADSBLOL_POINT_MAX_RESPONSE_BYTES);
       const normalized = normalizeAdsbLolPointResponse(payload);
@@ -2921,9 +3064,40 @@ async function fetchAdsbLolPointFallback(req) {
   }
 }
 
-async function serveAdsbLolPointFallback(req, res, requestedMode, reason) {
-  const fallback = await fetchAdsbLolPointFallback(req);
+/**
+ * Serve the labelled 250 nm (or bbox-derived) adsb.lol regional snapshot.
+ *
+ * The point API answers a circle around the anchor; when the caller asked for
+ * an explicit bounding box the rows are filtered back to that box so the
+ * response never claims aircraft outside the requested region. The coverage
+ * header names the anchor radius (and the box filter when applied).
+ *
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ * @param {string} requestedMode
+ * @param {string} reason X-OpenSky-Auth-Reason value describing why adsb.lol answered.
+ * @param {{anchor:{lat:number, lon:number}, bbox:object|null, radiusNm:number}|null} [region]
+ * @returns {Promise<boolean>} true when a response was written.
+ */
+async function serveAdsbLolPointFallback(req, res, requestedMode, reason, region = null) {
+  const resolvedRegion = region || regionForRequest(req);
+  const fallback = await fetchAdsbLolPointFallback(resolvedRegion);
   if (!fallback) return false;
+  const target = adsbLolPointTarget(resolvedRegion);
+  let body = fallback.body;
+  let count = fallback.count;
+  if (resolvedRegion.bbox) {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && Array.isArray(parsed.states)) {
+        parsed.states = filterStatesToBbox(parsed.states, resolvedRegion.bbox);
+        count = parsed.states.length;
+        body = JSON.stringify(parsed);
+      }
+    } catch {
+      // Keep the cached body as-is if it cannot be parsed for filtering.
+    }
+  }
   res.writeHead(200, {
     ...buildOpenSkyHeaders({
       cacheStatus: fallback.cacheStatus,
@@ -2932,10 +3106,10 @@ async function serveAdsbLolPointFallback(req, res, requestedMode, reason) {
       reason,
     }),
     'X-Flight-Source': 'adsb.lol',
-    'X-Flight-Coverage': `${ADSBLOL_POINT_RADIUS_NM}nm regional fallback`,
-    'X-Flight-Count': String(fallback.count),
+    'X-Flight-Coverage': coverageLabelForTarget(resolvedRegion, target),
+    'X-Flight-Count': String(count),
   });
-  res.end(fallback.body);
+  res.end(body);
   return true;
 }
 
@@ -2954,6 +3128,152 @@ function openSkySourceIsStale(sourceEpochMs, now = Date.now()) {
 }
 
 /**
+ * Fetch /states/all under a hard wall-clock bound (worldwide or a forwarded
+ * bounding box — see openSkyStatesUrl).
+ * The signal covers both the response headers and the body read, so a stalled
+ * Vercel→OpenSky connection rejects with TimeoutError instead of holding the
+ * serverless function until the platform kills it.
+ *
+ * @param {Record<string,string>} headers
+ * @param {string} [url]
+ * @returns {Promise<{upstream: Response, body: string}>}
+ */
+async function fetchOpenSkyStates(headers, url = OPENSKY_UPSTREAM_URL) {
+  const upstream = await fetch(url, {
+    headers,
+    signal: AbortSignal.timeout(OPENSKY_UPSTREAM_TIMEOUT_MS),
+  });
+  const body = await upstream.text();
+  return { upstream, body };
+}
+
+/**
+ * Terminal "aircraft upstream unavailable" responder for /api/opensky.
+ *
+ * Order of preference (honesty first, latency second):
+ *   1. last-good OpenSky snapshot as a STALE 200 (only for worldwide/default
+ *      requests — a bbox-scoped request must never be handed a snapshot that
+ *      ignores its box),
+ *   2. bounded adsb.lol regional snapshot around the request's region anchor
+ *      (labelled X-Flight-Source: adsb.lol + X-Flight-Coverage),
+ *   3. an explicitly labelled 503 `{degraded:true, …}` with Retry-After —
+ *      never the old opaque 502 `{"error":"OpenSky proxy error"}`.
+ *
+ * @param {import('http').IncomingMessage} req
+ * @param {import('http').ServerResponse} res
+ * @param {{requestedMode:string, usedMode?:string, reason:string, detail?:string, retryAfterSeconds?:number, tryFallback?:boolean, region?:object|null, allowCachedSnapshot?:boolean}} opts
+ * @returns {Promise<void>}
+ */
+async function respondOpenSkyUnavailable(req, res, {
+  requestedMode,
+  usedMode = 'unavailable',
+  reason,
+  detail,
+  retryAfterSeconds = 30,
+  tryFallback = true,
+  region = null,
+  allowCachedSnapshot = true,
+}) {
+  if (res.headersSent || res.writableEnded) return;
+  const resolvedRegion = region || regionForRequest(req);
+  const retryAfter = Math.max(1, Math.round(Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : 30));
+  if (allowCachedSnapshot && _openskyCacheBody) {
+    const cachedMeta = _openskyCacheMeta || {
+      requestedMode,
+      usedMode: 'unknown',
+      reason: 'cached_stale',
+    };
+    res.writeHead(_openskyCacheStatus || 200, buildOpenSkyHeaders({
+      cacheStatus: 'STALE',
+      requestedMode: cachedMeta.requestedMode || requestedMode,
+      usedMode: cachedMeta.usedMode || 'unknown',
+      reason: `${reason}_serving_stale`,
+      staleSeconds: (Date.now() - _openskyCacheTime) / 1000,
+      retryAfterSeconds: retryAfter,
+    }));
+    res.end(_openskyCacheBody);
+    return;
+  }
+  if (tryFallback && await serveAdsbLolPointFallback(req, res, requestedMode, reason, resolvedRegion)) return;
+  if (res.headersSent || res.writableEnded) return;
+  const message = detail
+    ? `Aircraft upstream unavailable: ${detail}`
+    : 'Aircraft upstream unavailable';
+  res.writeHead(503, {
+    ...buildOpenSkyHeaders({
+      cacheStatus: 'MISS',
+      requestedMode,
+      usedMode,
+      reason,
+      retryAfterSeconds: retryAfter,
+    }),
+    'Retry-After': String(retryAfter),
+    'X-Flight-Source': 'none',
+    'X-Flight-Degraded': 'upstream-unavailable',
+  });
+  res.end(JSON.stringify({
+    error: message,
+    degraded: true,
+    reason,
+    sources: ['OpenSky Network', 'adsb.lol regional fallback'],
+    retryAfterSeconds: retryAfter,
+  }));
+}
+
+/**
+ * Test hook: clear every module-level OpenSky proxy state (cache, cooldown,
+ * transport backoff, token, adsb.lol regional cache). Tests drive the real
+ * handler in one process, so they must not inherit each other's cache.
+ */
+export function _resetOpenSkyProxyStateForTest() {
+  _openskyToken = null;
+  _openskyTokenExpiry = 0;
+  _openskyTokenPromise = null;
+  _openskyCacheBody = null;
+  _openskyCacheStatus = 0;
+  _openskyCacheTime = 0;
+  _openskyCacheMeta = null;
+  _openskyCacheSourceEpochMs = null;
+  _openskyTtlMs = OPENSKY_CACHE_MS;
+  _openskyCooldownUntil = 0;
+  _openskyTransportBackoffUntil = 0;
+  _openskyAuthWarned = false;
+  _openskyAuthModeWarned = false;
+  _adsbLolPointCache.clear();
+  _adsbLolPointInFlight.clear();
+}
+
+/**
+ * Test hook: clear module-level live-AIS state (Open Waters stream cache and
+ * region, Digitraffic snapshot, Pelyr cache/rate window) so one HTTP test does
+ * not inherit another's data. Disposes any open Open Waters socket too.
+ */
+export function _resetAisLiveStateForTest() {
+  if (_aisAdapter) _aisAdapter.dispose();
+  _aisAdapter = null;
+  _aisWatchdogPolicy = null;
+  _aisNeedsRearm = false;
+  _openWatersRegion = null;
+  _openWatersLastRequestAt = 0;
+  _openWatersResubscribedAt = 0;
+  _openWatersServerlessCache = null;
+  _openWatersServerlessInFlight = null;
+  _openWatersServerlessBackoffUntil = 0;
+  _openWatersServerlessLastFailure = null;
+  _aisStreamVessels.clear();
+  _aisStreamStatic.clear();
+  _aisStreamTracks.clear();
+  _aisStreamTrackPending.clear();
+  _digitrafficSnapshot = null;
+  _digitrafficMeta = null;
+  _digitrafficInFlight = null;
+  _pelyrCache = null;
+  _pelyrInFlight = null;
+  _pelyrLastAttemptAt = 0;
+  _pelyrBackoffUntil = 0;
+}
+
+/**
  * Vite plugin: OpenSky Network proxy with multi-mode auth and response caching.
  *
  * Supports four auth modes controlled by OPENSKY_AUTH_MODE env:
@@ -2962,9 +3282,14 @@ function openSkySourceIsStale(sourceEpochMs, now = Date.now()) {
  *   - 'auto'   — try OAuth first, fall back to Basic, then anon
  *   - 'anon'   — no credentials
  *
- * Successful responses are cached for OPENSKY_CACHE_MS (~9 s). On
- * upstream failure the proxy serves a stale cached response if available, or
- * a bounded 250 nm adsb.lol point snapshot around the current view anchor.
+ * Successful worldwide responses are cached for OPENSKY_CACHE_MS (~9 s). The
+ * request's viewport hint is resolved to a region (openskyRegion.js): an
+ * explicit `lamin`/`lomin`/`lamax`/`lomax` box is forwarded to OpenSky, a
+ * `lat`/`lon` anchor or the app's home region anchors the bounded 250 nm
+ * adsb.lol point snapshot. On Vercel (where the OpenSky egress stalls) the
+ * regional adsb.lol source answers first; elsewhere OpenSky does, and adsb.lol
+ * is the fallback. When every source fails the proxy answers a labelled 503
+ * `{degraded:true}` (card t_e2a2bddc).
  *
  * @returns {import('vite').Plugin}
  */
@@ -2972,15 +3297,37 @@ function openSkyProxy() {
   return {
     name: 'opensky-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/opensky');
       server.middlewares.use('/api/opensky', async (req, res) => {
+        if (!guardKeylessProxy('/api/opensky', req, res, rateLimiter)) return;
         try {
           const requestedMode = normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE);
+          const region = regionForRequest(req);
+          const upstreamUrl = openSkyStatesUrl(region);
+          // A bbox-scoped OpenSky answer is only valid for that box, so a
+          // bbox request neither reads nor writes the shared worldwide
+          // snapshot cache below (it is always served by the regional source
+          // or re-fetched for its own box).
+          const cacheable = !region.bbox;
           const now = Date.now();
           const inCooldown = now < _openskyCooldownUntil;
-          // Fresh-enough cache (adaptive TTL) OR any cache during a 429
-          // cooldown: serve it without touching upstream. Stale-during-cooldown
+          const inTransportBackoff = now < _openskyTransportBackoffUntil;
+          // Vercel→OpenSky stalls (every bounded cold-function fetch times out
+          // at 4.5 s) while adsb.lol answers from the same egress in ~0.4 s:
+          // on Vercel the regional source answers first and OpenSky stays the
+          // fallback. Elsewhere OpenSky is primary so the worldwide snapshot
+          // keeps working.
+          const regionalFirst = preferRegionalSource();
+          if (regionalFirst) {
+            if (await serveAdsbLolPointFallback(req, res, requestedMode, 'regional_primary_vercel', region)) {
+              return;
+            }
+          }
+          // Fresh-enough cache (adaptive TTL), any cache during a 429 cooldown,
+          // or any cache while the primary is backing off after a transport
+          // failure: serve it without touching upstream. Stale-during-cooldown
           // is deliberate (credit governor): last-good planes beat a dead layer.
-          if (_openskyCacheBody && (now - _openskyCacheTime < _openskyTtlMs || inCooldown)) {
+          if (cacheable && _openskyCacheBody && (now - _openskyCacheTime < _openskyTtlMs || inCooldown || inTransportBackoff)) {
             if (
               openSkySourceIsStale(_openskyCacheSourceEpochMs, now)
               && await serveAdsbLolPointFallback(
@@ -2988,6 +3335,7 @@ function openSkyProxy() {
                 res,
                 requestedMode,
                 'opensky_snapshot_stale_regional_fallback',
+                region,
               )
             ) {
               return;
@@ -2998,15 +3346,20 @@ function openSkyProxy() {
               reason: 'cached',
             };
             const isStale = now - _openskyCacheTime >= _openskyTtlMs;
+            const staleReason = inCooldown
+              ? 'rate_limited_serving_stale'
+              : (inTransportBackoff ? 'upstream_backoff_serving_stale' : (cachedMeta.reason || 'cached'));
             res.writeHead(
               _openskyCacheStatus || 200,
               buildOpenSkyHeaders({
                 cacheStatus: isStale ? 'STALE' : 'HIT',
                 requestedMode: cachedMeta.requestedMode || requestedMode,
                 usedMode: cachedMeta.usedMode || 'unknown',
-                reason: isStale ? 'rate_limited_serving_stale' : (cachedMeta.reason || 'cached'),
+                reason: isStale ? staleReason : (cachedMeta.reason || 'cached'),
                 staleSeconds: isStale ? (now - _openskyCacheTime) / 1000 : undefined,
-                retryAfterSeconds: inCooldown ? (_openskyCooldownUntil - now) / 1000 : undefined,
+                retryAfterSeconds: inCooldown
+                  ? (_openskyCooldownUntil - now) / 1000
+                  : (inTransportBackoff ? (_openskyTransportBackoffUntil - now) / 1000 : undefined),
               })
             );
             res.end(_openskyCacheBody);
@@ -3016,7 +3369,7 @@ function openSkyProxy() {
           // synthesize the 429 locally — hammering upstream mid-cooldown can't
           // succeed and just burns goodwill.
           if (inCooldown) {
-            if (await serveAdsbLolPointFallback(req, res, requestedMode, 'opensky_cooldown_regional_fallback')) return;
+            if (!regionalFirst && await serveAdsbLolPointFallback(req, res, requestedMode, 'opensky_cooldown_regional_fallback', region)) return;
             res.writeHead(429, buildOpenSkyHeaders({
               cacheStatus: 'COOLDOWN',
               requestedMode,
@@ -3027,11 +3380,30 @@ function openSkyProxy() {
             res.end(JSON.stringify({ error: 'OpenSky rate limited; proxy cooling down.' }));
             return;
           }
+          // Backing off after a transport failure (timeout / network error) with
+          // nothing cached: skip the primary that just burned the wall, serve
+          // the labelled regional snapshot or the labelled degraded 503.
+          if (inTransportBackoff) {
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode: 'none',
+              reason: 'upstream_backoff',
+              detail: 'OpenSky Network is backing off after a failed fetch and the adsb.lol regional fallback is unavailable',
+              retryAfterSeconds: (_openskyTransportBackoffUntil - now) / 1000,
+              region,
+              tryFallback: !regionalFirst,
+              allowCachedSnapshot: cacheable,
+            });
+            return;
+          }
 
           const basicUser = process.env.OPENSKY_USERNAME || '';
           const basicPass = process.env.OPENSKY_PASSWORD || '';
           const hasBasicCreds = Boolean(basicUser && basicPass);
-          const headers = { 'Accept': 'application/json' };
+          const headers = {
+            Accept: 'application/json',
+            'User-Agent': userAgent('opensky-proxy'),
+          };
           let usedMode = 'anon';
           let reason = 'forced_anonymous';
 
@@ -3067,24 +3439,54 @@ function openSkyProxy() {
             }
           }
 
-          let upstream = await fetch('https://opensky-network.org/api/states/all?extended=1', { headers });
-          // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials
-          if (
-            (upstream.status === 401 || upstream.status === 403) &&
-            requestedMode === 'auto' &&
-            usedMode === 'oauth' &&
-            hasBasicCreds
-          ) {
-            const retryHeaders = {
-              Accept: 'application/json',
-              Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
-            };
-            upstream = await fetch('https://opensky-network.org/api/states/all?extended=1', { headers: retryHeaders });
-            usedMode = 'basic';
-            reason = 'oauth_rejected_fallback_basic';
+          let upstream;
+          let body;
+          try {
+            ({ upstream, body } = await fetchOpenSkyStates(headers, upstreamUrl));
+            // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials
+            if (
+              (upstream.status === 401 || upstream.status === 403) &&
+              requestedMode === 'auto' &&
+              usedMode === 'oauth' &&
+              hasBasicCreds
+            ) {
+              const retryHeaders = {
+                Accept: 'application/json',
+                'User-Agent': userAgent('opensky-proxy'),
+                Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
+              };
+              ({ upstream, body } = await fetchOpenSkyStates(retryHeaders, upstreamUrl));
+              usedMode = 'basic';
+              reason = 'oauth_rejected_fallback_basic';
+            }
+          } catch (error) {
+            // Bounded fetch failed: timeout (Vercel→OpenSky stall) or network
+            // error. Back off the primary so the next request is not stalled
+            // again, then answer from cache / the adsb.lol regional fallback /
+            // a labelled degraded 503 instead of the old opaque 502.
+            const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+            const transportReason = timedOut ? 'upstream_timeout' : 'upstream_fetch_failed';
+            const timeoutLabel = `${Math.round(OPENSKY_UPSTREAM_TIMEOUT_MS / 100) / 10} s`;
+            const detail = timedOut
+              ? `OpenSky Network did not answer within ${timeoutLabel} and the adsb.lol regional fallback is unavailable`
+              : `OpenSky Network fetch failed (${error?.message || error}) and the adsb.lol regional fallback is unavailable`;
+            console.warn('[OpenSky Proxy]', timedOut
+              ? `upstream timeout after ${OPENSKY_UPSTREAM_TIMEOUT_MS} ms`
+              : (error?.message || error));
+            _openskyTransportBackoffUntil = Date.now() + OPENSKY_TRANSPORT_BACKOFF_MS;
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode,
+              reason: transportReason,
+              detail,
+              retryAfterSeconds: OPENSKY_TRANSPORT_BACKOFF_MS / 1000,
+              region,
+              tryFallback: !regionalFirst,
+              allowCachedSnapshot: cacheable,
+            });
+            return;
           }
 
-          let body = await upstream.text();
           const sourceEpochMs = upstream.ok ? openSkySourceEpochMs(body) : null;
           if (
             upstream.ok
@@ -3094,15 +3496,18 @@ function openSkyProxy() {
               res,
               requestedMode,
               'opensky_snapshot_stale_regional_fallback',
+              region,
             )
           ) {
             // Keep the last global snapshot available as a fail-soft cache,
             // but do not label or render it as a fresh live result.
-            _openskyCacheBody = body;
-            _openskyCacheStatus = upstream.status;
-            _openskyCacheTime = now;
-            _openskyCacheSourceEpochMs = sourceEpochMs;
-            _openskyCacheMeta = { requestedMode, usedMode, reason };
+            if (cacheable) {
+              _openskyCacheBody = body;
+              _openskyCacheStatus = upstream.status;
+              _openskyCacheTime = now;
+              _openskyCacheSourceEpochMs = sourceEpochMs;
+              _openskyCacheMeta = { requestedMode, usedMode, reason };
+            }
             return;
           }
           if (upstream.status === 429) {
@@ -3117,7 +3522,7 @@ function openSkyProxy() {
             _openskyCooldownUntil = now + cooldownMs;
             // Serve the last-good body instead of the 429 when we have one —
             // the layer keeps rendering (STALE-cued) instead of dying.
-            if (_openskyCacheBody && _openskyCacheStatus === 200) {
+            if (cacheable && _openskyCacheBody && _openskyCacheStatus === 200) {
               res.writeHead(200, buildOpenSkyHeaders({
                 cacheStatus: 'STALE',
                 requestedMode,
@@ -3131,12 +3536,13 @@ function openSkyProxy() {
             }
           }
 
-          if (!upstream.ok && !_openskyCacheBody) {
+          if (!upstream.ok && !(cacheable && _openskyCacheBody)) {
             const servedFallback = await serveAdsbLolPointFallback(
               req,
               res,
               requestedMode,
               `opensky_http_${upstream.status}_regional_fallback`,
+              region,
             );
             if (servedFallback) return;
           }
@@ -3173,6 +3579,21 @@ function openSkyProxy() {
               });
               reason = 'auth_required';
             }
+          } else if (!upstream.ok && upstream.status !== 429) {
+            // Upstream 5xx (or another non-2xx that is not auth / rate-limit):
+            // an honest labelled degraded 503 beats forwarding OpenSky's opaque
+            // error page. The regional fallback was just attempted above.
+            await respondOpenSkyUnavailable(req, res, {
+              requestedMode,
+              usedMode,
+              reason: `opensky_http_${upstream.status}`,
+              detail: `OpenSky Network returned HTTP ${upstream.status} and the adsb.lol regional fallback is unavailable`,
+              retryAfterSeconds: 30,
+              tryFallback: false,
+              region,
+              allowCachedSnapshot: cacheable,
+            });
+            return;
           }
 
           // Refine the reason string to reflect the actual outcome
@@ -3185,67 +3606,50 @@ function openSkyProxy() {
           }
 
           // Only cache successful responses — error responses (401/403/429/5xx)
-          // should not be served from cache on subsequent requests
+          // should not be served from cache on subsequent requests. A
+          // bbox-scoped answer never enters the shared worldwide cache.
           if (upstream.ok) {
-            _openskyCacheBody = body;
-            _openskyCacheStatus = upstream.status;
-            _openskyCacheTime = now;
-            _openskyCacheSourceEpochMs = sourceEpochMs;
-            _openskyCacheMeta = {
-              requestedMode,
-              usedMode,
-              reason,
-            };
+            if (cacheable) {
+              _openskyCacheBody = body;
+              _openskyCacheStatus = upstream.status;
+              _openskyCacheTime = now;
+              _openskyCacheSourceEpochMs = sourceEpochMs;
+              _openskyCacheMeta = {
+                requestedMode,
+                usedMode,
+                reason,
+              };
+            }
             // Credit governor: adapt the cache TTL to the remaining daily
             // budget so a continuously-open app stretches its polls instead of
             // exhausting the quota mid-day. Success also clears any cooldown.
             const remaining = Number(upstream.headers.get('x-rate-limit-remaining'));
             _openskyTtlMs = openskyAdaptiveTtlMs(remaining);
             _openskyCooldownUntil = 0;
+            _openskyTransportBackoffUntil = 0;
           }
 
-          res.writeHead(
-            upstream.status,
-            buildOpenSkyHeaders({
-              cacheStatus: 'MISS',
-              requestedMode,
-              usedMode,
-              reason,
-            })
-          );
+          const openSkyResponseHeaders = buildOpenSkyHeaders({
+            cacheStatus: 'MISS',
+            requestedMode,
+            usedMode,
+            reason,
+          });
+          if (upstream.ok && region.bbox) {
+            openSkyResponseHeaders['X-Flight-Coverage'] = coverageLabelForBbox(region.bbox);
+          }
+          res.writeHead(upstream.status, openSkyResponseHeaders);
           res.end(body);
         } catch (e) {
-          console.error('[OpenSky Proxy]', e.message);
-          if (_openskyCacheBody) {
-            const cachedMeta = _openskyCacheMeta || {
-              requestedMode: normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE),
-              usedMode: 'unknown',
-              reason: 'cached_stale',
-            };
-            res.writeHead(
-              _openskyCacheStatus || 200,
-              buildOpenSkyHeaders({
-                cacheStatus: 'STALE',
-                requestedMode: cachedMeta.requestedMode || OPENSKY_AUTH_MODE_DEFAULT,
-                usedMode: cachedMeta.usedMode || 'unknown',
-                reason: cachedMeta.reason || 'cached_stale',
-              })
-            );
-            res.end(_openskyCacheBody);
-            return;
-          }
+          console.error('[OpenSky Proxy]', e?.message || e);
           const requestedMode = normalizeOpenSkyAuthMode(process.env.OPENSKY_AUTH_MODE);
-          if (await serveAdsbLolPointFallback(req, res, requestedMode, 'opensky_proxy_error_regional_fallback')) return;
-          res.writeHead(
-            502,
-            buildOpenSkyHeaders({
-              cacheStatus: 'MISS',
-              requestedMode,
-              usedMode: 'error',
-              reason: 'proxy_error',
-            })
-          );
-          res.end(JSON.stringify({ error: 'OpenSky proxy error' }));
+          await respondOpenSkyUnavailable(req, res, {
+            requestedMode,
+            usedMode: 'error',
+            reason: 'proxy_error',
+            detail: `proxy error (${e?.message || e}) and the adsb.lol regional fallback is unavailable`,
+            retryAfterSeconds: 30,
+          });
         }
       });
     },
@@ -3307,7 +3711,9 @@ function gbfsProxy() {
   return {
     name: 'gbfs-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/gbfs');
       server.middlewares.use('/api/gbfs', async (req, res) => {
+        if (!guardKeylessProxy('/api/gbfs', req, res, rateLimiter)) return;
         try {
           if (req.method !== 'GET') {
             res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -4552,7 +4958,9 @@ function cctvProxy() {
   return {
     name: 'cctv-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/cctv');
       server.middlewares.use('/api/cctv', async (req, res) => {
+        if (!guardKeylessProxy('/api/cctv', req, res, rateLimiter)) return;
         try {
           const sources = await getCctvSources();
           const sourceById = new Map(sources.map((source) => [source.id, source]));
@@ -4776,7 +5184,9 @@ function adsbLolProxy() {
   return {
     name: 'adsblol-proxy',
     configureServer(server) {
+      const rateLimiter = makeKeylessProxyLimiter('/api/adsblol/mil');
       server.middlewares.use('/api/adsblol/mil', async (req, res) => {
+        if (!guardKeylessProxy('/api/adsblol/mil', req, res, rateLimiter)) return;
         try {
           const now = Date.now();
           if (_cache && now - _cacheAt < CACHE_MS) {
@@ -4947,74 +5357,531 @@ async function serveKeylessDigitrafficAis(incoming, res) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Multi-source live AIS collectors (Open Waters + Digitraffic + Pelyr)
+// ---------------------------------------------------------------------------
+// One failing source must never take the others down: every collector catches
+// its own errors and reports a per-source status, and the payload builder
+// merges whatever rows the healthy sources returned.
+
+/** True when at least one keyed AIS source (Open Waters or Pelyr) is configured. */
+function hasKeyedAisSource() {
+  return Boolean(openWatersToken()) || pelyrStatus().enabled;
+}
+
+/** Attribution line for the Open Waters source (including its upstream credits). */
+function openWatersAttributionText() {
+  return `${OPEN_WATERS_ATTRIBUTION}; source credits: ${OPEN_WATERS_SOURCE_CREDITS.join('; ')}`;
+}
+
+/** Attribution line for the Pelyr source (including the required source credits). */
+function pelyrAttributionText() {
+  return `${PELYR_ATTRIBUTION}; source credits: ${PELYR_REQUIRED_SOURCE_CREDITS.join('; ')}`;
+}
+
+/** Milliseconds env override (0 allowed), falling back when unset/invalid. */
+function openWatersMsEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+/** True when the process is a Vercel serverless function instance. */
+function isServerlessRuntime() {
+  return Boolean(process.env.VERCEL);
+}
+
+/** Map one watchdog snapshot to the per-source entry /api/ais-live carries. */
+function openWatersEntryFromFeed(base, feed, region) {
+  return {
+    ...base,
+    status: feed.status === 'open' ? 'live' : feed.status,
+    region,
+    error: feed.error ?? null,
+    lastMessageAt: feed.lastMessageAt ?? null,
+    silentForMs: feed.silentForMs ?? null,
+    reconnectAttempt: feed.reconnectAttempt ?? 0,
+    nextAttemptAt: feed.nextAttemptAt ?? null,
+    watchdog: feed.watchdog || 'armed',
+  };
+}
+
+/** Watchdog statuses during which waiting for the first vessel messages can still succeed. */
+const OPENWATERS_WAIT_ELIGIBLE = new Set(['idle', 'connecting', 'live', 'stale', 'open']);
+
 /**
- * Vite plugin: AISStream live vessel cache.
+ * Wait a bounded time for the newly-opened Open Waters stream to deliver its
+ * first vessel messages.
  *
- * AISStream does not support browser CORS and requires a private API key, so
- * the Vite server keeps one backend websocket open and exposes a same-origin
- * JSON snapshot to the Cesium layer.
+ * Returns early when enough vessels are cached, shortly after the first
+ * message arrives (so a sparse region does not stall the request), or as soon
+ * as the watchdog reports a terminal state (auth failure, retry backoff, no
+ * transport) — there is nothing left to wait for then.
+ */
+async function waitForOpenWatersInitialRows({ deadlineMs, settleMs, targetRows, pollMs }) {
+  const terminalWaitStates = new Set(['auth-failed', 'down', 'unsupported', 'missing-key', 'reconnecting']);
+  let rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+  let feed = aisStreamStatusSnapshot();
+  let firstRowAt = 0;
+  // The socket may already have delivered frames while ensure() ran.
+  if (rows.length > 0) firstRowAt = Date.now();
+  while (true) {
+    if (rows.length >= targetRows) break;
+    if (firstRowAt && Date.now() - firstRowAt >= settleMs) break;
+    if (terminalWaitStates.has(feed.status) || !OPENWATERS_WAIT_ELIGIBLE.has(feed.status)) break;
+    if (Date.now() >= deadlineMs) break;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    feed = aisStreamStatusSnapshot();
+    rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+    if (rows.length > 0 && !firstRowAt) firstRowAt = Date.now();
+  }
+  return { rows, feed };
+}
+
+/** Fresh (or recently stale) serverless snapshot for the requested region, or null. */
+function serverlessCachedOpenWaters(requestedRegion, now) {
+  const cache = _openWatersServerlessCache;
+  if (!cache) return null;
+  const sameBox = regionsEqual(cache.region, requestedRegion)
+    || regionContains(cache.region, requestedRegion);
+  if (!sameBox) return null;
+  const age = now - cache.fetchedAt;
+  if (age <= openWatersMsEnv('OPENWATERS_SERVERLESS_CACHE_MS', OPENWATERS_SERVERLESS_CACHE_MS)) {
+    return {
+      rows: cache.rows,
+      entry: {
+        ...cache.entry,
+        // A cached snapshot with rows is the live feed for this cache window.
+        status: cache.rows.length ? 'live' : cache.entry.status,
+        error: cache.rows.length ? null : cache.entry.error,
+        silentForMs: cache.rows.length ? 0 : cache.entry.silentForMs,
+      },
+      cached: true,
+    };
+  }
+  // Expired cache: serve it as an explicit stale snapshot while re-collecting
+  // is backed off, instead of dropping vessels the viewer can still use.
+  if (cache.rows.length && age <= AISSTREAM_STALE_MS && now < _openWatersServerlessBackoffUntil) {
+    return {
+      rows: cache.rows,
+      entry: {
+        ...cache.entry,
+        status: 'stale',
+        error: _openWatersServerlessLastFailure?.error
+          || 'Open Waters snapshot cached — waiting for the next stream collection',
+        silentForMs: age,
+      },
+      cached: true,
+    };
+  }
+  return null;
+}
+
+/**
+ * One serverless collection: open the single stream for this instance, wait a
+ * bounded time for initial vessels, snapshot, then terminate the socket.
+ */
+async function runServerlessOpenWatersCollection(region, key, base) {
+  const startedAt = Date.now();
+  // Fresh subscription: this socket is opened for this collection only, so
+  // older rows must not be mistaken for fresh positions (or end the wait).
+  _openWatersRegion = region;
+  clearOpenWatersCache();
+  _openWatersLastRequestAt = startedAt;
+  try {
+    ensureAisStreamConnection();
+    const { rows, feed } = await waitForOpenWatersInitialRows({
+      deadlineMs: startedAt + openWatersMsEnv('OPENWATERS_INITIAL_WAIT_MS', OPENWATERS_INITIAL_WAIT_MS),
+      settleMs: openWatersMsEnv('OPENWATERS_INITIAL_SETTLE_MS', OPENWATERS_INITIAL_SETTLE_MS),
+      targetRows: OPENWATERS_INITIAL_TARGET_ROWS,
+      pollMs: OPENWATERS_WAIT_POLL_MS,
+    });
+    const entry = openWatersEntryFromFeed(base, feed, region);
+    const finishedAt = Date.now();
+    if (rows.length > 0) {
+      _openWatersServerlessCache = {
+        key,
+        region,
+        rows,
+        entry,
+        fetchedAt: finishedAt,
+        lastMessageAt: feed.lastMessageAt ?? null,
+      };
+      _openWatersServerlessBackoffUntil = 0;
+      _openWatersServerlessLastFailure = null;
+    } else {
+      _openWatersServerlessBackoffUntil = finishedAt
+        + openWatersMsEnv('OPENWATERS_SERVERLESS_RETRY_MS', OPENWATERS_SERVERLESS_RETRY_MS);
+      _openWatersServerlessLastFailure = {
+        status: entry.status === 'live' ? 'stale' : entry.status,
+        error: entry.error || 'Open Waters delivered no vessels in the collection window',
+      };
+    }
+    return { rows, entry };
+  } finally {
+    // Free the stream slot: the instance may be frozen after the response and
+    // the free plan allows 2 streams per account.
+    teardownIdleOpenWaters();
+  }
+}
+
+/** Serverless Open Waters collection with in-flight sharing, cache and backoff. */
+async function collectOpenWatersServerless(incoming, base) {
+  const requestedRegion = resolveOpenWatersSubscriptionRegion(incoming);
+  const key = regionKey(requestedRegion);
+  // Serialise collections on this instance: one Open Waters stream at a time.
+  while (_openWatersServerlessInFlight) {
+    try {
+      await _openWatersServerlessInFlight.promise;
+    } catch { /* the owning request reports its own failure */ }
+  }
+  const now = Date.now();
+  const cached = serverlessCachedOpenWaters(requestedRegion, now);
+  if (cached) return cached;
+  if (now < _openWatersServerlessBackoffUntil) {
+    const failure = _openWatersServerlessLastFailure;
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: failure?.status || 'down',
+        region: requestedRegion,
+        error: failure?.error || 'Open Waters stream cooling down after an upstream failure',
+        watchdog: 'serverless',
+      },
+      backedOff: true,
+    };
+  }
+  const promise = runServerlessOpenWatersCollection(requestedRegion, key, base);
+  _openWatersServerlessInFlight = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (_openWatersServerlessInFlight && _openWatersServerlessInFlight.promise === promise) {
+      _openWatersServerlessInFlight = null;
+    }
+  }
+}
+
+/**
+ * Collect the Open Waters stream snapshot for a viewer request.
+ * Never throws — a failed source reports its own status.
+ * @returns {Promise<{entry: Object, rows: Array<Object>}>}
+ */
+async function collectOpenWatersSource(incoming) {
+  const attribution = openWatersAttributionText();
+  const base = {
+    id: OPEN_WATERS_SOURCE_ID,
+    label: OPEN_WATERS_SOURCE_LABEL,
+    attribution,
+    staleAfterMs: AISSTREAM_SILENCE_REPORT_MS,
+  };
+  if (!openWatersToken()) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'missing-key',
+        region: null,
+        coverage: 'not configured',
+        error: `${OPEN_WATERS_TOKEN_ENV} is not set`,
+        watchdog: 'armed',
+      },
+    };
+  }
+  try {
+    if (isServerlessRuntime()) {
+      return await collectOpenWatersServerless(incoming, base);
+    }
+    const region = configureOpenWatersSubscription(incoming);
+    ensureAisStreamConnection();
+    const feed = aisStreamStatusSnapshot();
+    const rows = aisStreamRows(AISSTREAM_CACHE_MAX);
+    return {
+      rows,
+      entry: openWatersEntryFromFeed(base, feed, region),
+    };
+  } catch (error) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        region: _openWatersRegion || OPEN_WATERS_DEFAULT_REGION,
+        error: error?.message || 'Open Waters AIS error',
+        watchdog: isServerlessRuntime() ? 'serverless' : 'armed',
+      },
+    };
+  }
+}
+
+/** Digitraffic (keyless, Baltic Sea) as a multi-source collector. Never throws. */
+async function collectDigitrafficSource() {
+  const base = {
+    id: DIGITRAFFIC_SOURCE_ID,
+    label: DIGITRAFFIC_SOURCE_LABEL,
+    attribution: DIGITRAFFIC_ATTRIBUTION,
+    keyless: true,
+    region: null,
+    coverage: 'Baltic Sea',
+    staleAfterMs: DIGITRAFFIC_STALE_MS,
+    watchdog: 'keyless-poller',
+  };
+  const now = Date.now();
+  try {
+    const snapshot = await fetchDigitrafficSnapshot();
+    const fresh = now - snapshot.fetchedAt <= DIGITRAFFIC_FRESH_MS;
+    return {
+      rows: snapshot.rows,
+      entry: {
+        ...base,
+        status: fresh ? 'live' : 'stale',
+        error: fresh ? null : 'Digitraffic refresh failed — serving cached vessels',
+        lastMessageAt: snapshot.fetchedAt,
+        silentForMs: fresh ? 0 : Math.max(0, now - snapshot.fetchedAt),
+      },
+    };
+  } catch (error) {
+    const stale = _digitrafficSnapshot;
+    if (stale && now - stale.fetchedAt <= DIGITRAFFIC_STALE_MS) {
+      return {
+        rows: stale.rows,
+        entry: {
+          ...base,
+          status: 'stale',
+          error: 'Digitraffic AIS unavailable — serving cached vessels',
+          lastMessageAt: stale.fetchedAt,
+          silentForMs: Math.max(0, now - stale.fetchedAt),
+        },
+      };
+    }
+    console.warn('[AIS:digitraffic] multi-source fetch failed:', error?.message || error);
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        error: 'Digitraffic open AIS is temporarily unavailable',
+        lastMessageAt: null,
+        silentForMs: null,
+      },
+    };
+  }
+}
+
+/**
+ * Cached, rate-limited Pelyr REST snapshot for the viewer's region.
  *
- * Keyless fallback: when AISSTREAM_API_KEY is unset, the same endpoint serves
- * the public Fintraffic Digitraffic open AIS feed (Baltic Sea, no key, no
- * sign-up) with an honest coverage note instead of a 503.
+ * Free plan: 2 REST requests/minute and 1,000 vessels per response. The
+ * snapshot is cached for PELYR_REST_CACHE_MS (30 s) and an in-flight request is
+ * shared, so concurrent viewers hit the upstream at most once per 30 s — 2/min.
+ */
+async function fetchPelyrSnapshot(incoming) {
+  const region = resolveViewerRegion(incoming?.searchParams);
+  const key = regionKey(region);
+  const now = Date.now();
+  if (_pelyrCache && _pelyrCache.key === key && now - _pelyrCache.fetchedAt <= PELYR_REST_CACHE_MS) {
+    return { cache: _pelyrCache, region: _pelyrCache.region, fresh: true };
+  }
+  if (_pelyrInFlight && _pelyrInFlight.key === key) {
+    return _pelyrInFlight.promise;
+  }
+  if (now < _pelyrBackoffUntil) {
+    if (_pelyrCache && _pelyrCache.key === key) {
+      return { cache: _pelyrCache, region: _pelyrCache.region, fresh: false };
+    }
+    throw new Error('Pelyr is backing off after an upstream error');
+  }
+  if (now - _pelyrLastAttemptAt < PELYR_REST_MIN_INTERVAL_MS) {
+    if (_pelyrCache && _pelyrCache.key === key) {
+      return { cache: _pelyrCache, region: _pelyrCache.region, fresh: false };
+    }
+    throw new Error('Pelyr REST budget reached (2 requests/minute)');
+  }
+  const token = String(process.env[PELYR_TOKEN_ENV] || '').trim();
+  const { url, region: bounded } = pelyrVesselsRequest(region, { max: PELYR_MAX_REST_VESSELS });
+  const request = (async () => {
+    _pelyrLastAttemptAt = Date.now();
+    try {
+      const response = await fetch(url, {
+        headers: pelyrRestHeaders(token),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!response.ok) {
+        _pelyrBackoffUntil = Date.now() + 60_000;
+        throw new Error(`Pelyr API HTTP ${response.status}`);
+      }
+      const payload = await response.json();
+      const normalized = normalizePelyrVesselsResponse(payload, { maxRows: PELYR_MAX_REST_VESSELS });
+      _pelyrCache = {
+        key,
+        region: bounded,
+        rows: normalized.rows,
+        fetchedAt: Date.now(),
+        truncated: normalized.truncated,
+      };
+      return { cache: _pelyrCache, region: bounded, fresh: true };
+    } finally {
+      _pelyrInFlight = null;
+    }
+  })();
+  _pelyrInFlight = { key, promise: request };
+  return request;
+}
+
+/**
+ * Collect the optional Pelyr source. Disabled unless PELYR_ENABLED=1 AND
+ * PELYR_API_KEY is set; skipped cleanly when the key is absent. Never throws.
+ */
+async function collectPelyrSource(incoming) {
+  const status = pelyrStatus();
+  const base = {
+    id: PELYR_SOURCE_ID,
+    label: PELYR_SOURCE_LABEL,
+    attribution: pelyrAttributionText(),
+    staleAfterMs: PELYR_STALE_MS,
+    watchdog: 'pelyr-rest',
+  };
+  if (!status.enabled) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'disabled',
+        region: null,
+        coverage: 'disabled',
+        error: status.hasKey
+          ? 'Pelyr is disabled by flag (PELYR_ENABLED is not 1) until licensing is confirmed'
+          : `${PELYR_TOKEN_ENV} is not set`,
+      },
+    };
+  }
+  try {
+    const result = await fetchPelyrSnapshot(incoming);
+    const cache = result.cache;
+    const fresh = result.fresh === true;
+    return {
+      rows: cache.rows,
+      entry: {
+        ...base,
+        status: fresh ? 'live' : 'stale',
+        region: cache.region,
+        error: fresh ? null : 'Pelyr snapshot cached — rate limited to 2 requests/minute',
+        lastMessageAt: cache.fetchedAt,
+        silentForMs: fresh ? 0 : Math.max(0, Date.now() - cache.fetchedAt),
+      },
+    };
+  } catch (error) {
+    return {
+      rows: [],
+      entry: {
+        ...base,
+        status: 'down',
+        region: PELYR_DEFAULT_REGION,
+        error: error?.message || 'Pelyr AIS unavailable',
+      },
+    };
+  }
+}
+
+/** Track-history sub-route in multi-source mode (Open Waters accumulated samples). */
+function serveAisTrack(incoming, res) {
+  const mmsi = String(incoming.searchParams.get('mmsi') || '').trim();
+  res.statusCode = /^\d{5,10}$/.test(mmsi) ? 200 : 400;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (res.statusCode !== 200) {
+    res.end(JSON.stringify({ error: 'mmsi query param required', samples: [] }));
+    return;
+  }
+  res.end(JSON.stringify({
+    mmsi,
+    samples: openWatersToken() ? readAisTrack(mmsi) : [],
+    source: `${OPEN_WATERS_SOURCE_LABEL} (accumulated since server start)`,
+    sourceLabel: OPEN_WATERS_SOURCE_LABEL,
+    retainedSec: Math.floor(AISSTREAM_STALE_MS / 1000),
+  }));
+}
+
+/**
+ * Multi-source `/api/ais-live` response: Open Waters (viewer region) +
+ * Digitraffic (Baltic Sea, always) + Pelyr (only when explicitly enabled),
+ * merged and de-duplicated by MMSI with per-source status/regions/credits.
+ */
+async function serveMultiSourceAis(incoming, res) {
+  const send = (statusCode, body) => {
+    res.statusCode = statusCode;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify(body));
+  };
+  const maxRows = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
+  // Run both collectors together: the serverless Open Waters wait must not add
+  // to the Digitraffic fetch time (client timeout is 10 s).
+  const [openWaters, digitraffic] = await Promise.all([
+    collectOpenWatersSource(incoming),
+    collectDigitrafficSource(),
+  ]);
+  const collected = [
+    { ...openWaters.entry, rows: openWaters.rows },
+    { ...digitraffic.entry, rows: digitraffic.rows },
+  ];
+  const pelyr = pelyrStatus();
+  if (pelyr.enabled || pelyr.hasKey || pelyr.optedIn) {
+    const pelyrResult = await collectPelyrSource(incoming);
+    collected.push({ ...pelyrResult.entry, rows: pelyrResult.rows });
+  }
+  const payload = buildMultiSourceAisPayload({ sources: collected, maxRows, now: Date.now() });
+  const statusCode = payload.status === 'down' && payload.rows.length === 0 ? 503 : 200;
+  send(statusCode, {
+    ...payload,
+    error: payload.error,
+    // Honest-failure metadata at the aggregate level (per-source detail above).
+    silentForMs: payload.silentForMs,
+    reconnectAttempt: payload.reconnectAttempt,
+    nextAttemptAt: payload.nextAttemptAt,
+    staleAfterMs: payload.staleAfterMs,
+    watchdog: payload.watchdog,
+  });
+}
+
+/**
+ * Vite plugin: multi-source live vessel cache.
+ *
+ * Upstreams do not support browser CORS (and keyed ones require a credential),
+ * so the Vite/Nitro server holds the upstream connections and exposes one
+ * same-origin JSON snapshot to the Cesium layer:
+ *   - Open Waters AIS (wss://ais.openwaters.io/v0/stream, OPENWATERS_API_TOKEN)
+ *     — one shared connection, bounded region (default Singapore, follows the
+ *     viewer), clamped to the free plan's 400 sq deg.
+ *   - Fintraffic Digitraffic open AIS (Baltic Sea, keyless, always on).
+ *   - Pelyr (REST, PELYR_API_KEY + PELYR_ENABLED=1) — disabled by default
+ *     until Pelyr confirms map-display use.
+ *
+ * Keyless deployments (no OPENWATERS_API_TOKEN, Pelyr off) serve Digitraffic
+ * alone with the existing honest coverage note.
  */
 function aisLiveProxy() {
   function install(middlewares) {
+    const rateLimiter = makeKeylessProxyLimiter('/api/ais-live');
     middlewares.use('/api/ais-live', async (req, res) => {
+      if (!guardKeylessProxy('/api/ais-live', req, res, rateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
-        // Keyless deployments serve the public Digitraffic AIS feed.
-        if (!process.env.AISSTREAM_API_KEY) {
+        // Keyless deployments serve the public Digitraffic AIS feed alone.
+        if (!hasKeyedAisSource()) {
           await serveKeylessDigitrafficAis(incoming, res);
           return;
         }
-        ensureAisStreamConnection();
-
         // Track sub-route MUST be handled before the rows snapshot — this
         // mount prefix-matches every subpath, so without this branch
         // /api/ais-live/track would be silently answered with vessel rows.
         if (incoming.pathname === '/track' || incoming.pathname.startsWith('/track/')) {
-          const mmsi = String(incoming.searchParams.get('mmsi') || '').trim();
-          res.statusCode = /^\d{5,10}$/.test(mmsi) ? 200 : 400;
-          res.setHeader('Content-Type', 'application/json; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-store');
-          if (res.statusCode !== 200) {
-            res.end(JSON.stringify({ error: 'mmsi query param required', samples: [] }));
-            return;
-          }
-          res.end(JSON.stringify({
-            mmsi,
-            samples: readAisTrack(mmsi),
-            source: 'AISStream (accumulated since server start)',
-            retainedSec: Math.floor(AISSTREAM_STALE_MS / 1000),
-          }));
+          serveAisTrack(incoming, res);
           return;
         }
-
-        const maxRows = clampInt(incoming.searchParams.get('maxRows'), 1, AISSTREAM_CACHE_MAX, AISSTREAM_CACHE_MAX);
-        const rows = aisStreamRows(maxRows);
-
-        const feed = aisStreamStatusSnapshot();
-
-        res.statusCode = process.env.AISSTREAM_API_KEY ? 200 : 503;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.end(JSON.stringify({
-          rows,
-          source: 'AISStream',
-          status: feed.status,
-          error: feed.error,
-          refreshing: feed.status !== 'live',
-          newestPositionAt: newestAisPositionAt(rows),
-          lastMessageAt: feed.lastMessageAt,
-          // Honest-failure metadata: how long the feed has been quiet, which
-          // recovery attempt we are on, and when the next one lands.
-          silentForMs: feed.silentForMs,
-          reconnectAttempt: feed.reconnectAttempt,
-          nextAttemptAt: feed.nextAttemptAt,
-          staleAfterMs: feed.staleAfterMs,
-          watchdog: feed.watchdog,
-        }));
+        await serveMultiSourceAis(incoming, res);
       } catch (error) {
         res.statusCode = 502;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -5101,7 +5968,10 @@ function trackBackfillProxies() {
   }
 
   function install(middlewares) {
+    const openskyTrackRateLimiter = makeKeylessProxyLimiter('/api/opensky-track');
+    const adsblolTraceRateLimiter = makeKeylessProxyLimiter('/api/adsblol/trace');
     middlewares.use('/api/opensky-track', async (req, res) => {
+      if (!guardKeylessProxy('/api/opensky-track', req, res, openskyTrackRateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         const icao24 = String(incoming.searchParams.get('icao24') || '').trim().toLowerCase();
@@ -5126,6 +5996,7 @@ function trackBackfillProxies() {
     });
 
     middlewares.use('/api/adsblol/trace', async (req, res) => {
+      if (!guardKeylessProxy('/api/adsblol/trace', req, res, adsblolTraceRateLimiter)) return;
       try {
         const incoming = new URL(req.url || '', 'http://localhost');
         const hex = String(incoming.searchParams.get('hex') || '').trim().toLowerCase();
@@ -6417,7 +7288,9 @@ const GEV_REALTIME_TOOLS = [
 function aisWebSocketImpl() {
   if (_aisWebSocketImpl !== undefined) return _aisWebSocketImpl;
   try {
-    _aisWebSocketImpl = createRequire(import.meta.url)('ws');
+    _aisWebSocketImpl = typeof NodeWebSocket === 'function'
+      ? NodeWebSocket
+      : createRequire(import.meta.url)('ws');
   } catch (error) {
     _aisWebSocketImpl = null;
     console.warn('[AISStream] `ws` is unavailable; the live vessel feed is off.', error?.message || '');
@@ -6432,30 +7305,27 @@ function aisWebSocketImpl() {
  * .env into process.env — the reverted watchdog read these at import time and
  * silently ignored every .env value, including its own kill switch.
  *
- * A custom subscription (one harbor, one message type) can be legitimately
- * silent for minutes, so the silence watch only self-arms for the default
- * worldwide subscription. An operator with a narrow filter opts back in by
- * setting AISSTREAM_SILENCE_TIMEOUT_MS to a value sized for that filter; 0 is
- * an explicit kill switch.
+ * Open Waters' subscription is a bounded region by design (a viewer's region or
+ * the Singapore default), so a quiet socket can be legitimate. The silence
+ * watch therefore stays off unless an operator opts in with
+ * OPENWATERS_SILENCE_TIMEOUT_MS / AISSTREAM_SILENCE_TIMEOUT_MS sized for the
+ * region; 0 is an explicit kill switch.
  */
 function aisWatchdogPolicy() {
   if (_aisWatchdogPolicy) return _aisWatchdogPolicy;
-  const customSubscription = Boolean(
-    process.env.AISSTREAM_BOUNDING_BOXES || process.env.AISSTREAM_MESSAGE_TYPES,
-  );
   const override = parseSilenceTimeoutEnv(
-    process.env.AISSTREAM_SILENCE_TIMEOUT_MS,
+    process.env.OPENWATERS_SILENCE_TIMEOUT_MS || process.env.AISSTREAM_SILENCE_TIMEOUT_MS,
     (message) => console.warn(message),
   );
   const reportMs = override.kind === 'timeout' ? override.value : AISSTREAM_SILENCE_REPORT_MS;
   _aisWatchdogPolicy = {
-    silenceWatch: override.kind === 'off' ? false : (override.kind === 'timeout' || !customSubscription),
+    silenceWatch: override.kind === 'timeout',
     reportMs,
     recycleMs: Math.round(reportMs * AISSTREAM_RECYCLE_RATIO),
     // Overridable so the watchdog can be exercised end-to-end against a local
-    // stand-in upstream without opening a connection to AISStream (which
-    // allows only one per key).
-    url: process.env.AISSTREAM_URL || AISSTREAM_URL,
+    // stand-in upstream without opening a connection to Open Waters (whose
+    // free plan allows only two streams per account).
+    url: process.env.OPENWATERS_URL || OPEN_WATERS_STREAM_URL,
   };
   return _aisWatchdogPolicy;
 }
@@ -6466,6 +7336,8 @@ function aisWatchdogPolicy() {
  *
  * Never rebuilt: it owns the socket-generation namespace, and a restarted
  * namespace would let a pre-disposal handler act on its successor's socket.
+ * The socket constructor sends the identifying outbound identity header the Open
+ * Waters free plan expects.
  */
 function aisAdapter() {
   if (_aisAdapter) return _aisAdapter;
@@ -6473,7 +7345,9 @@ function aisAdapter() {
     createSocket: (url) => {
       const WebSocketCtor = aisWebSocketImpl();
       if (!WebSocketCtor) throw new Error('ws transport unavailable');
-      return new WebSocketCtor(url);
+      return new WebSocketCtor(url, {
+        headers: { 'User-Agent': userAgent('ais-proxy') },
+      });
     },
     resolveUrl: () => aisWatchdogPolicy().url,
     buildSubscription: aisStreamSubscription,
@@ -6497,20 +7371,136 @@ function aisWatchdogBudgets() {
 }
 
 /**
+ * Open Waters token (OPENWATERS_API_TOKEN) — never logged, only fingerprinted.
+ * @returns {string}
+ */
+function openWatersToken() {
+  return String(process.env[OPEN_WATERS_TOKEN_ENV] || '').trim();
+}
+
+/**
  * Fingerprint the credential so a key change can clear the terminal
  * auth-failed state. Only a truncated digest is kept — never the key.
  */
 function aisKeyFingerprint() {
-  const key = process.env.AISSTREAM_API_KEY;
+  const key = openWatersToken();
   if (!key) return null;
-  return createHash('sha256').update(String(key)).digest('hex').slice(0, 12);
+  return createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
+
+/** Message types subscribed on the Open Waters socket (operator override allowed). */
+function openWatersMessageTypes() {
+  // OPENWATERS_MESSAGE_TYPES wins; the existing AISSTREAM_MESSAGE_TYPES name
+  // stays supported so an operator's current override keeps working.
+  const raw = process.env.OPENWATERS_MESSAGE_TYPES || process.env.AISSTREAM_MESSAGE_TYPES;
+  if (!raw) return [...AIS_DEFAULT_MESSAGE_TYPES];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length) return parsed.map(String);
+  } catch { /* not JSON → CSV below */ }
+  const csv = raw.split(',').map((entry) => entry.trim()).filter(Boolean);
+  return csv.length ? csv : [...AIS_DEFAULT_MESSAGE_TYPES];
+}
+
+/**
+ * Operator-supplied bounding box override. Only honoured when it fits the Open
+ * Waters free-plan limit (≤400 sq deg, ≤20° per side); an over-limit box (e.g.
+ * the old worldwide default) is ignored in favour of the bounded Singapore
+ * default rather than silently clamped to an arbitrary ocean corner.
+ */
+function openWatersEnvRegion() {
+  const raw = process.env.OPENWATERS_BOUNDING_BOXES || process.env.AISSTREAM_BOUNDING_BOXES;
+  if (!raw) return null;
+  let boxes;
+  try {
+    boxes = JSON.parse(raw);
+  } catch {
+    console.warn('[AIS:openwaters] OPENWATERS_BOUNDING_BOXES is not valid JSON; using the default region');
+    return null;
+  }
+  const first = Array.isArray(boxes) ? boxes[0] : null;
+  const south = Number(first?.[0]?.[0]);
+  const west = Number(first?.[0]?.[1]);
+  const north = Number(first?.[1]?.[0]);
+  const east = Number(first?.[1]?.[1]);
+  if (![south, west, north, east].every(Number.isFinite)) return null;
+  const latSpan = Math.abs(north - south);
+  const lonSpan = Math.abs(east - west);
+  if (latSpan > 20 || lonSpan > 20 || latSpan * lonSpan > OPEN_WATERS_MAX_AREA_DEG2) {
+    console.warn('[AIS:openwaters] OPENWATERS_BOUNDING_BOXES exceeds the 400 sq deg free-plan limit; using the default region');
+    return null;
+  }
+  return clampRegion({ label: 'Operator region', south, west, north, east });
+}
+
+/**
+ * Region for this viewer request: the viewer's lat/lon (bounded box centred on
+ * the camera) or explicit bbox wins, then a valid operator override, then the
+ * bounded Singapore default. Always clamped to the free-plan limit.
+ */
+function resolveOpenWatersSubscriptionRegion(incoming) {
+  const params = incoming?.searchParams;
+  const hasViewerRegion = Boolean(params && (params.get('lat') || params.get('lon') || params.get('bbox')));
+  if (hasViewerRegion) return resolveViewerRegion(params);
+  return openWatersEnvRegion() || resolveViewerRegion(null);
+}
+
+/** Drop accumulated vessels/tracks when the subscription region changes. */
+function clearOpenWatersCache() {
+  _aisStreamVessels.clear();
+  _aisStreamStatic.clear();
+  _aisStreamTracks.clear();
+  _aisStreamTrackPending.clear();
+}
+
+/**
+ * Point the single upstream Open Waters connection at the viewer's region.
+ *
+ * One connection is shared by every viewer: a request whose region lies inside
+ * the current subscription is served as-is; a request outside it sends a new
+ * subscription frame on the SAME socket (Open Waters is AISStream-compatible
+ * and a subscription frame replaces the previous one), throttled so camera
+ * movement cannot hammer the upstream. A viewer change never opens a second
+ * stream — the free plan allows 2 streams per account and we hold 1 for Open
+ * Waters (+ at most 1 for Pelyr's stream, currently unused: REST only).
+ */
+function configureOpenWatersSubscription(incoming) {
+  const now = Date.now();
+  _openWatersLastRequestAt = now;
+  const requested = resolveOpenWatersSubscriptionRegion(incoming);
+  if (!_openWatersRegion) {
+    _openWatersRegion = requested;
+    return _openWatersRegion;
+  }
+  if (regionsEqual(_openWatersRegion, requested) || regionContains(_openWatersRegion, requested)) {
+    return _openWatersRegion;
+  }
+  if (now - _openWatersResubscribedAt < OPENWATERS_RESUBSCRIBE_MIN_MS) {
+    return _openWatersRegion;
+  }
+  _openWatersRegion = requested;
+  _openWatersResubscribedAt = now;
+  if (_aisAdapter && typeof _aisAdapter.send === 'function') {
+    _aisAdapter.send(aisStreamSubscriptionFor(requested));
+  }
+  clearOpenWatersCache();
+  return requested;
+}
+
+/** Close the idle Open Waters socket so warm instances don't hold stream slots. */
+function teardownIdleOpenWaters() {
+  if (!_aisAdapter) return;
+  _aisAdapter.dispose();
 }
 
 /**
  * Drive the watchdog once. Called on every /api/ais-live request and on the
  * background interval, so recovery does not depend on browser traffic.
+ * The background interval never opens the stream for an idle instance: it only
+ * keeps an active subscription alive and tears it down after OPENWATERS_IDLE_MS.
  */
 function ensureAisStreamConnection() {
+  if (!openWatersToken() || !_openWatersRegion) return;
   const adapter = aisAdapter();
   if (_aisNeedsRearm) {
     // Post-dispose re-arm, now that the restarted server's .env is loaded. The
@@ -6520,7 +7510,7 @@ function ensureAisStreamConnection() {
   }
   const policy = aisWatchdogPolicy();
   adapter.ensure({
-    hasKey: Boolean(process.env.AISSTREAM_API_KEY),
+    hasKey: Boolean(openWatersToken()),
     hasTransport: Boolean(aisWebSocketImpl()),
     silenceWatch: policy.silenceWatch,
     keyFingerprint: aisKeyFingerprint(),
@@ -6531,8 +7521,8 @@ function aisStreamStatusSnapshot() {
   const snapshot = _aisAdapter ? _aisAdapter.snapshot() : null;
   if (snapshot) return snapshot;
   return {
-    status: process.env.AISSTREAM_API_KEY ? 'idle' : 'missing-key',
-    error: process.env.AISSTREAM_API_KEY ? null : 'AISSTREAM_API_KEY is not set',
+    status: openWatersToken() ? 'idle' : 'missing-key',
+    error: openWatersToken() ? null : `${OPEN_WATERS_TOKEN_ENV} is not set`,
     lastMessageAt: null,
     silentForMs: null,
     reconnectAttempt: 0,
@@ -6550,9 +7540,15 @@ function startAisStreamWatchdogTick() {
   if (_aisStreamTickTimer) return;
   _aisStreamTickTimer = setInterval(() => {
     try {
+      const now = Date.now();
+      if (!openWatersToken() || !_openWatersRegion) return;
+      if (now - _openWatersLastRequestAt > OPENWATERS_IDLE_MS) {
+        teardownIdleOpenWaters();
+        return;
+      }
       ensureAisStreamConnection();
     } catch (error) {
-      console.warn('[AISStream] watchdog tick failed', error?.message || '');
+      console.warn('[AIS:openwaters] watchdog tick failed', error?.message || '');
     }
   }, AISSTREAM_TICK_MS);
   _aisStreamTickTimer.unref?.();
@@ -6576,6 +7572,9 @@ function disposeAisStream() {
     _aisStreamTickTimer = null;
   }
   if (_aisAdapter) _aisAdapter.dispose();
+  _openWatersRegion = null;
+  _openWatersLastRequestAt = 0;
+  _openWatersResubscribedAt = 0;
   // Drop the cached policy and re-arm LAZILY. Re-deriving budgets here would
   // read process.env before the restarted server's loadEnv() has repopulated
   // it, caching the outgoing configuration; the next ensure() runs after that.
@@ -6583,12 +7582,21 @@ function disposeAisStream() {
   _aisNeedsRearm = true;
 }
 
+/**
+ * Subscription frame for a region: Open Waters AIS token as APIKey, one
+ * clamped bounding box (free plan: ≤400 sq deg / 20° per side), default AIS
+ * message types.
+ */
+function aisStreamSubscriptionFor(region) {
+  return buildStreamSubscription({
+    token: openWatersToken(),
+    region: region || _openWatersRegion || OPEN_WATERS_DEFAULT_REGION,
+    messageTypes: openWatersMessageTypes(),
+  });
+}
+
 function aisStreamSubscription() {
-  return {
-    APIKey: process.env.AISSTREAM_API_KEY,
-    BoundingBoxes: parseJsonEnv('AISSTREAM_BOUNDING_BOXES', AISSTREAM_DEFAULT_BBOXES),
-    FilterMessageTypes: parseCsvOrJsonEnv('AISSTREAM_MESSAGE_TYPES', AISSTREAM_DEFAULT_MESSAGE_TYPES),
-  };
+  return aisStreamSubscriptionFor(_openWatersRegion);
 }
 
 /**
@@ -6603,65 +7611,36 @@ function aisStreamSubscription() {
  * @returns {boolean} True when an AIS record was recognised.
  */
 function ingestAisStreamEnvelope(envelope) {
-  // Single shared recognition rule (also used by the adapter's tests), so the
-  // liveness predicate that ships is the one under test. An envelope carrying
-  // only an MMSI is not proof the feed works.
-  if (!isRecognizedAisEnvelope(envelope)) return false;
-
-  const messageType = envelope?.MessageType;
-  const message = envelope?.Message?.[messageType] || {};
-  const metadata = envelope?.MetaData || envelope?.Metadata || {};
-  const mmsi = stringValue(metadata.MMSI ?? message.UserID ?? message.UserId ?? message.Mmsi);
+  // Single shared recognition + normalization rule lives in openWatersAis.js so
+  // the shipped predicate is unit-tested against real-shaped frames.
+  const mmsiHint = stringValue(
+    (envelope?.MetaData || envelope?.Metadata)?.MMSI
+      ?? envelope?.Message?.[envelope?.MessageType]?.UserID,
+  );
+  const previousStatic = mmsiHint ? _aisStreamStatic.get(mmsiHint) || null : null;
+  const result = normalizeAisStreamEnvelope(envelope, { previousStatic, nowMs: Date.now() });
+  if (!result.recognized) return false;
+  const mmsi = result.mmsi;
   if (!mmsi) return false;
 
-  if (messageType === 'ShipStaticData' || messageType === 'StaticDataReport') {
-    const staticData = {
-      name: vesselNameFromAis(metadata, message, _aisStreamStatic.get(mmsi)),
-      type: vesselTypeFromAis(message, _aisStreamStatic.get(mmsi)),
-      destination: stringValue(message.Destination),
-      imo: stringValue(message.ImoNumber ?? message.IMO),
-    };
-    _aisStreamStatic.set(mmsi, staticData);
-    mergeAisStaticIntoLiveVessel(mmsi, staticData);
+  if (result.staticData) {
+    _aisStreamStatic.set(mmsi, result.staticData);
+    mergeAisStaticIntoLiveVessel(mmsi, result.staticData);
   }
 
-  const lat = numberValue(metadata.latitude ?? metadata.Latitude ?? message.Latitude);
-  const lon = numberValue(metadata.longitude ?? metadata.Longitude ?? message.Longitude);
   // A positionless but well-formed record (static data) is still the feed
   // delivering AIS traffic, so it counts as liveness.
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return true;
+  if (!result.row) return true;
 
-  const staticData = _aisStreamStatic.get(mmsi) || {};
   _aisStreamVessels.set(mmsi, {
-    lat,
-    lon,
-    name: vesselNameFromAis(metadata, message, staticData) || `MMSI ${mmsi}`,
-    mmsi,
-    imo: stringValue(message.ImoNumber ?? message.IMO ?? staticData.imo),
-    type: vesselTypeFromAis(message, staticData),
-    destination: stringValue(message.Destination ?? staticData.destination),
-    speed: numberValue(message.Sog ?? message.SOG),
-    course: numberValue(message.Cog ?? message.COG),
-    heading: normalizedHeading(message.TrueHeading ?? message.Heading),
-    last_position_UTC: normalizeAisTimestamp(metadata.time_utc ?? metadata.TimeUtc),
-    // Use the AIS message's own report time, not server ingest wall-clock —
-    // trail spacing and dead reckoning depend on true fix epochs.
-    last_position_epoch: aisEpochSeconds(metadata.time_utc ?? metadata.TimeUtc),
+    ...result.row,
     _updatedAt: Date.now(),
   });
 
-  appendAisTrackSample(mmsi, lat, lon, aisEpochSeconds(metadata.time_utc ?? metadata.TimeUtc));
+  appendAisTrackSample(mmsi, result.row.lat, result.row.lon, result.row.last_position_epoch);
 
   pruneAisStreamCache();
   return true;
-}
-
-/**
- * Parses an AISStream UTC timestamp into epoch seconds (fallback: now).
- */
-function aisEpochSeconds(value) {
-  const ms = Date.parse(normalizeAisTimestamp(value));
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
 }
 
 /**
@@ -6742,26 +7721,7 @@ function mergeAisStaticIntoLiveVessel(mmsi, staticData) {
   if (staticData.imo && !existing.imo) existing.imo = staticData.imo;
 }
 
-function vesselNameFromAis(metadata, message, staticData = {}) {
-  return stringValue(
-    metadata.ShipName
-      ?? message.Name
-      ?? message.ShipName
-      ?? message.ReportA?.Name
-      ?? staticData.name
-  );
-}
-
-function vesselTypeFromAis(message, staticData = {}) {
-  return stringValue(
-    message.Type
-      ?? message.ShipType
-      ?? message.ReportB?.ShipType
-      ?? staticData.type
-  );
-}
-
-function aisStreamRows(maxRows) {
+function aisStreamRows(maxRows = AISSTREAM_CACHE_MAX) {
   const cutoff = Date.now() - AISSTREAM_STALE_MS;
   const rows = [];
   for (const row of _aisStreamVessels.values()) {
@@ -7506,52 +8466,11 @@ function weatherEffectsProxy() {
   };
 }
 
-function parseJsonEnv(key, fallback) {
-  const value = process.env[key];
-  if (!value) return fallback;
-  try {
-    return JSON.parse(value);
-  } catch {
-    console.warn(`[AISStream] Invalid ${key}; using default.`);
-    return fallback;
-  }
-}
-
-function parseCsvOrJsonEnv(key, fallback) {
-  const value = process.env[key];
-  if (!value) return fallback;
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return value.split(',').map((entry) => entry.trim()).filter(Boolean);
-  }
-}
-
 // clampInt now lives in src/data/proxyHttp.js.
 
 function stringValue(value) {
   if (value === undefined || value === null) return '';
   return String(value).trim();
-}
-
-function numberValue(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
-function normalizedHeading(value) {
-  const heading = numberValue(value);
-  return heading !== null && heading >= 0 && heading <= 360 ? heading : null;
-}
-
-function normalizeAisTimestamp(value) {
-  const text = stringValue(value);
-  if (!text) return new Date().toISOString();
-  const normalized = text.replace(' +0000 UTC', 'Z').replace(' UTC', 'Z');
-  const date = new Date(normalized);
-  return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
 /**

@@ -26,10 +26,12 @@ function appEnvFetch(env) {
   });
 }
 
-test("the flag predicate matches src/lib/auth", () => {
+test("the flag predicate matches src/lib/auth (fail-closed: only explicit true)", () => {
   assert.equal(authEnabledFromEnvValue("false"), false);
   assert.equal(authEnabledFromEnvValue("true"), true);
-  assert.equal(authEnabledFromEnvValue(undefined), true);
+  assert.equal(authEnabledFromEnvValue(undefined), false);
+  assert.equal(authEnabledFromEnvValue(""), false);
+  assert.equal(authEnabledFromEnvValue("1"), false);
 });
 
 test("reads the value a live dev server resolved", async () => {
@@ -39,8 +41,8 @@ test("reads the value a live dev server resolved", async () => {
   );
 });
 
-test("a server started without the flag reads as sign-in on", async () => {
-  assert.equal(await probeDevAuthEnabled("http://127.0.0.1:8080", appEnvFetch({})), true);
+test("a server started without the flag reads as sign-in off", async () => {
+  assert.equal(await probeDevAuthEnabled("http://127.0.0.1:8080", appEnvFetch({})), false);
 });
 
 test("agreement passes", () => {
@@ -93,6 +95,8 @@ test("only a divergence warns the smoke verdict", () => {
 test("the build side resolves the template's shipped app-env", () => {
   assert.equal(buildAuthEnabled(projectRoot(), {}), false);
   assert.equal(buildAuthEnabled(projectRoot(), { VITE_AUTH_ENABLED: "true" }), true);
+  // Fail-closed: no flag at all is off, not on.
+  assert.equal(buildAuthEnabled(projectRoot(), { VITE_AUTH_ENABLED: "" }), false);
 });
 
 test("the CLI reports rather than silently passing when run via a symlink", async () => {

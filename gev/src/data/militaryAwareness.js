@@ -58,7 +58,7 @@ const TARGET_CARTOGRAPHIC_SCRATCH = Array.from({ length: 3 }, () => new Cesium.C
 const SOURCE_LABEL = {
   flights: 'OpenSky',
   military: 'adsb.lol',
-  'ais-live-vessels': 'AISStream',
+  'ais-live-vessels': 'Live AIS',
   'military-installations': 'OpenStreetMap',
 };
 
