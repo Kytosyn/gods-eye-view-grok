@@ -1,0 +1,43 @@
+name: Feature request
+description: Propose a new layer, capability or improvement to the globe.
+title: "[feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        God's Eye View uses public data sources only, and each source keeps its own licence and attribution.
+        Sources and licences are listed in [docs/DATA_SOURCES.md](https://github.com/Kytosyn/gods-eye-view-grok/blob/main/docs/DATA_SOURCES.md).
+  - type: dropdown
+    id: mandate
+    attributes:
+      label: Which mandate clause does it serve?
+      options:
+        - Open community
+        - Open search across public web information
+        - Satellite view
+        - Public aircraft tracking
+        - Tanker / ship tracking
+        - Other / cross-cutting
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Public data source
+      description: Name and URL of the public source, its licence/attribution, and whether it needs an API key.
+      placeholder: e.g. OpenSky Network — opensky-network.org — non-commercial terms, no key
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should it do?
+      description: What the user sees and does, and which layer or /api endpoint it would add or change.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Coverage, caveats and alternatives
+      description: Expected coverage (global or regional), how it should degrade without a key, and any similar layer already in the globe.
