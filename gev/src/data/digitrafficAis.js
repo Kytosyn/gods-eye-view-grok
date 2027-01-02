@@ -20,9 +20,12 @@
  * @module digitrafficAis
  */
 
+import { OUTBOUND_USER_AGENT } from './outboundIdentity.js';
+
 export const DIGITRAFFIC_LOCATIONS_URL = 'https://meri.digitraffic.fi/api/ais/v1/locations';
 export const DIGITRAFFIC_VESSELS_URL = 'https://meri.digitraffic.fi/api/ais/v1/vessels';
-export const DIGITRAFFIC_USER_AGENT = 'GodsEyeView/0.1 (+https://github.com/Kytosyn/gods-eye-view-grok)';
+// Single outbound identity (outboundIdentity.js): Kytosyn repo UA, no duplicate literal.
+export const DIGITRAFFIC_USER_AGENT = OUTBOUND_USER_AGENT;
 export const DIGITRAFFIC_SOURCE_LABEL = 'Digitraffic Open AIS (Baltic Sea)';
 export const DIGITRAFFIC_ATTRIBUTION = 'Fintraffic Digitraffic open AIS data (CC BY 4.0)';
 export const DIGITRAFFIC_COVERAGE = Object.freeze({

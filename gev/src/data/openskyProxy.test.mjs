@@ -29,6 +29,7 @@ delete process.env.OPENSKY_CLIENT_SECRET;
 
 const { dispatchGevProxy } = await import('../../connect-adapter.mjs');
 const { _resetOpenSkyProxyStateForTest, fetchOverpassPayload } = await import('../../vite.config.js');
+const { userAgent } = await import('./outboundIdentity.js');
 
 const realFetch = globalThis.fetch;
 
@@ -408,7 +409,7 @@ test('Overpass fan-out sends Accept + User-Agent and rotates past a 406 refusal'
   for (const call of seen) {
     assert.equal(call.method, 'POST');
     assert.equal(call.headers.Accept, 'application/json');
-    assert.equal(call.headers['User-Agent'], 'gods-eye-view-overpass-proxy/1.0');
+    assert.equal(call.headers['User-Agent'], userAgent('overpass-proxy'));
     assert.equal(call.headers['Content-Type'], 'application/x-www-form-urlencoded');
   }
 });

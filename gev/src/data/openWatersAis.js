@@ -19,6 +19,8 @@
  * @module openWatersAis
  */
 
+import { userAgent } from './outboundIdentity.js';
+
 export const OPEN_WATERS_STREAM_URL = 'wss://ais.openwaters.io/v0/stream';
 export const OPEN_WATERS_DOCS_URL = 'https://openwaters.io/ais/';
 export const OPEN_WATERS_TOKEN_ENV = 'OPENWATERS_API_TOKEN';
@@ -41,7 +43,7 @@ export const OPEN_WATERS_SOURCE_CREDITS = Object.freeze([
  * version and a contact route). Open Waters' free plan asks clients to
  * identify themselves.
  */
-export const AIS_PROXY_USER_AGENT = 'GodsEyeView/0.1 (ais-proxy; +https://github.com/Kytosyn/gods-eye-view-grok)';
+export const AIS_PROXY_USER_AGENT = userAgent('ais-proxy');
 
 /**
  * AIS message types subscribed by default (same set the vessel layer renders).
