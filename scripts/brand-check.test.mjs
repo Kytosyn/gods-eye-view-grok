@@ -6,10 +6,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
+  FORBIDDEN_PLATFORM_MENTION,
   MAX_CARD_BYTES,
   OG_PENDING_MAX_AGE_MS,
   OG_PENDING_REL_PATH,
   computeBrandWarnings,
+  findPlatformMentions,
+  isPlatformMentionExempt,
   ogPendingActive,
   parseBrandCheckArgs,
   siteDeclaresOgTypeGame,
@@ -381,3 +384,53 @@ test(
   }
   },
 );
+
+// --- public-tree hygiene: the removed platform auth scaffold stays out ---
+
+test("no source file outside docs/attribution mentions the removed platform auth scaffold", () => {
+  assert.deepEqual(findPlatformMentions(TEMPLATE_ROOT), []);
+});
+
+test("the platform-mention scan flags source files and exempts docs/attribution", () => {
+  // Fixture tokens are assembled from fragments so this file carries no
+  // literal copy that the repo grep gate would flag.
+  const issuerHost = ["auth", "grok", "me"].join(".");
+  const productHost = ["grok", "com"].join(".");
+  const clientId = ["grok", "preview"].join("_");
+  const root = mkdtempSync(join(tmpdir(), "brand-mentions-"));
+  mkdirSync(join(root, "src"), { recursive: true });
+  mkdirSync(join(root, "docs"), { recursive: true });
+  writeFileSync(
+    join(root, "src/auth.ts"),
+    `const issuer = "https://${issuerHost}";\nconst id = "${clientId}";\n`,
+  );
+  writeFileSync(join(root, "src/clean.ts"), "export const ok = 1;\n");
+  writeFileSync(join(root, "docs/ROADMAP.md"), `history: ${issuerHost} ${productHost}\n`);
+  writeFileSync(join(root, "LICENSE"), `${["grok", "auth"].join("-")}\n`);
+  writeFileSync(join(root, "README.md"), `${clientId}\n`);
+
+  assert.deepEqual(findPlatformMentions(root), [
+    { file: "src/auth.ts", line: 1, text: `const issuer = "https://${issuerHost}";` },
+    { file: "src/auth.ts", line: 2, text: `const id = "${clientId}";` },
+  ]);
+  assert.equal(isPlatformMentionExempt("docs/ROADMAP.md"), true);
+  assert.equal(isPlatformMentionExempt("gev/LICENSE"), true);
+  assert.equal(isPlatformMentionExempt("README.md"), true);
+  assert.equal(isPlatformMentionExempt("src/lib/auth/server.ts"), false);
+});
+
+test("the forbidden-mention pattern matches every retired token", () => {
+  const tokens = [
+    ["grok", "com"].join("."),
+    ["auth", "grok", "me"].join("."),
+    ["grok", "sandbox"].join("-"),
+    ["grok", "preview"].join("_"),
+    ["grok", "auth"].join("-"),
+    ["GROK", "AUTH"].join("_"),
+  ];
+  for (const token of tokens) {
+    assert.ok(FORBIDDEN_PLATFORM_MENTION.test(`x ${token} y`), token);
+  }
+  assert.equal(FORBIDDEN_PLATFORM_MENTION.test("God's Eye View"), false);
+  assert.equal(FORBIDDEN_PLATFORM_MENTION.test("GodsEyeView/0.1"), false);
+});

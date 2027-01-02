@@ -14,9 +14,9 @@ import {
   DEGRADED_CACHE_CONTROL,
   LIVE_CACHE_CONTROL,
   TLE_TTL_MS,
+  TLE_UPSTREAM_USER_AGENT,
 } from './celestrakProxy.js';
 import { TLE_FALLBACK_SNAPSHOT, TLE_FALLBACK_TLES } from './tleFallbackBundle.js';
-import { userAgent } from './outboundIdentity.js';
 
 const FIXTURE_TLE = [
   'ISS (ZARYA)',
@@ -124,8 +124,8 @@ test('normal refresh: 200 MISS with Cache-Control s-maxage, then HIT with no sec
     assert.equal(calls[0].group, 'stations');
     assert.equal(
       calls[0].userAgent,
-      userAgent('celestrak-proxy'),
-      'CelesTrak requests carry the shared Kytosyn outbound User-Agent',
+      TLE_UPSTREAM_USER_AGENT,
+      'CelesTrak requests carry the descriptive Kytosyn outbound User-Agent',
     );
     assert.match(
       calls[0].userAgent,
@@ -180,6 +180,42 @@ test('throttled 403 with no cache → 200 BUNDLED-FALLBACK with x-tle-snapshot a
     assert.match(r.text, /^1 /m);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].group, 'stations');
+    // Honest age of the snapshot (snapshot fetched_at is 2026-12-31T23:49:13Z;
+    // real clock here) — the browser renders this as "snapshot … old".
+    const age = Number(r.headers.get('x-tle-age-seconds'));
+    assert.ok(Number.isInteger(age) && age > 0, `x-tle-age-seconds must be a positive integer, got ${age}`);
+  } finally {
+    await h.close();
+  }
+});
+
+test('degraded 200s carry an honest age header: BUNDLED-FALLBACK from the snapshot fetched_at, STALE-ERROR from the cache entry', async () => {
+  const fetchedMs = Date.parse(TLE_FALLBACK_SNAPSHOT.fetched_at);
+  let clock = fetchedMs + 9000_000;
+  let mode = 'throttle';
+  const { impl } = stubUpstream((group) => (
+    mode === 'ok' ? textResponse(FIXTURE_TLE) : textResponse(throttleBody(group, '2026-12-31 23:40:00'), 403)
+  ));
+  const h = await startProxy({ fetchImpl: impl, now: () => clock });
+  try {
+    const bundled = await h.request('/api/celestrak/stations');
+    assert.equal(bundled.status, 200);
+    assert.equal(bundled.headers.get('x-tle-cache'), 'BUNDLED-FALLBACK');
+    assert.equal(bundled.headers.get('x-tle-snapshot'), TLE_FALLBACK_SNAPSHOT.fetched_at);
+    assert.equal(bundled.headers.get('x-tle-age-seconds'), '9000', 'age = now − snapshot fetched_at');
+    assert.equal(bundled.headers.get('cache-control'), DEGRADED_CACHE_CONTROL);
+
+    mode = 'ok';
+    const warm = await h.request('/api/celestrak/visual');
+    assert.equal(warm.headers.get('x-tle-cache'), 'MISS');
+    assert.equal(warm.headers.get('x-tle-age-seconds'), null, 'live TLEs carry no age header');
+
+    mode = 'throttle';
+    clock += TLE_TTL_MS + 60_000;
+    const stale = await h.request('/api/celestrak/visual');
+    assert.equal(stale.headers.get('x-tle-cache'), 'STALE-ERROR');
+    assert.equal(stale.headers.get('x-tle-age-seconds'), String(TLE_TTL_MS / 1000 + 60));
+    assert.equal(stale.headers.get('x-tle-snapshot'), null, 'a stale cache entry is not the bundled snapshot');
   } finally {
     await h.close();
   }

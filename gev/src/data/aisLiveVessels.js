@@ -15,6 +15,14 @@ import {
   resolvePickId,
 } from './pickRegistry.js';
 import {
+  coverageExtentDegrees,
+  keylessCoverageRegion,
+  normalizeAisCoverage,
+  normalizeAisSources,
+  VESSEL_COVERAGE_EXTENT,
+  vesselCoverageNotice,
+} from './vesselCoverage.js';
+import {
   applyVesselOverlayPolicy,
   accentForVesselType,
   VESSEL_CARD_FADE_DISTANCE_M,
@@ -110,7 +118,7 @@ let _aisSessionSequence = 0;
  * "just now · 0 vessels".
  */
 const AIS_STATUS_REASON = {
-  'missing-key': 'AISSTREAM_API_KEY not set',
+  'missing-key': 'OPENWATERS_API_TOKEN not set',
   unsupported: 'live feed unsupported',
   connecting: 'connecting to feed…',
   closed: 'feed disconnected',
@@ -156,7 +164,7 @@ function describeDegradedAisFeed(status, payload) {
   if (status === 'auth-failed') {
     // Actionable, not a countdown: retrying cannot fix a rejected credential,
     // so the chip asks the operator to do the one thing that can.
-    return 'API key rejected — check AISSTREAM_API_KEY';
+    return 'Open Waters token rejected — check OPENWATERS_API_TOKEN';
   }
   if (status === 'stale') {
     const silentSec = Math.round(Number(payload?.silentForMs) / 1000);
@@ -340,7 +348,7 @@ const aisLiveVesselsLayer = {
   id: 'ais-live-vessels',
   name: 'Live AIS Vessels',
   icon: '◭',
-  source: 'AISStream',
+  source: 'Live AIS',
   updateInterval: REFRESH_MS,
   statsRefreshInterval: 1000,
 
@@ -388,6 +396,7 @@ const aisLiveVesselsLayer = {
     releaseContinuousRender('ais-vessels');
     unregisterPickOwner('ais-live-vessels');
     setVisible(false);
+    removeCoverageOutline();
     _vesselOverlayHost.clearSource(VESSEL_OVERLAY_SOURCE_ID);
     clearVesselInspection();
     destroySelectedVesselTrail();
@@ -410,6 +419,7 @@ const aisLiveVesselsLayer = {
     releaseContinuousRender('ais-vessels'); // direct-destroy path (perf wave 2 fix)
     if (state.abort) state.abort.abort();
     unregisterPickOwner('ais-live-vessels');
+    removeCoverageOutline();
     clearVesselInspection();
     destroySelectedVesselTrail();
     if (state.billboardCollection && viewer) {
@@ -646,6 +656,12 @@ const aisLiveVesselsLayer = {
 
   getStats() {
     const waitingForFirstPosition = state.firstConnectPhase === 'loading';
+    const coverageNotice = vesselCoverageNotice({
+      coverage: state.coverage,
+      camera: aisCameraView(),
+      count: state.count,
+      sources: state.sources,
+    });
     return {
       count: state.count,
       lastUpdate: state.lastUpdate,
@@ -656,9 +672,16 @@ const aisLiveVesselsLayer = {
       error: state.error,
       stale: state.stale,
       status: state.firstConnectPhase === 'unavailable' ? 'unavailable' : undefined,
-      // Honest provider label: the keyless feed is Digitraffic (Baltic Sea),
-      // not AISStream — the layer panel reads "LIVE · <source>".
+      // Honest provider label: one label per live source, e.g. "Open Waters AIS
+      // + Digitraffic Open AIS (Baltic Sea)" — never a mislabelled AISStream.
       source: state.sourceLabel || undefined,
+      // Which regions each live source covers (plain strings only — the layer
+      // panel and layerFeedState() concatenate these, so an object would read
+      // "[object Object]").
+      coverageNote: coverageNotice ? coverageNotice.short : undefined,
+      coverageNotice: coverageNotice ? coverageNotice.text : undefined,
+      coverageOutOfExtent: coverageNotice ? coverageNotice.outOfCoverage : undefined,
+      attribution: state.attribution || undefined,
       transportStatus: state.transportStatus,
       lastMessageAt: state.lastMessageAt,
       rawRowCount: state.rawRowCount,
@@ -689,8 +712,18 @@ const state = {
   rawRowCount: 0,
   acceptedRowCount: 0,
   /** Server-side feed provider label when it differs from the layer default
-   * (keyless deployments serve Digitraffic open AIS, not AISStream). */
+   * (e.g. "Open Waters AIS + Digitraffic Open AIS (Baltic Sea)"). */
   sourceLabel: null,
+  /** Coverage boundary carried by /api/ais-live (keyless Digitraffic only),
+   * normalized to `{ region, keyless, note }` or null. */
+  coverage: null,
+  /** Per-source display records from the multi-source `/api/ais-live`
+   * `sources[]` array (label, region coverage, status, attribution). */
+  sources: [],
+  /** Data-provider attribution string carried by /api/ais-live. */
+  attribution: null,
+  /** Scene entity outlining the keyless coverage extent, when shown. */
+  coverageOutline: null,
   /** Monotonic enable/reset owner for requests and first-connect timers. */
   sessionId: 0,
   /** @type {'idle'|'loading'|'ready'|'unavailable'} */
@@ -911,6 +944,12 @@ function applyAisFeedSnapshot(viewer, payload) {
   if (typeof payload?.sourceLabel === 'string' && payload.sourceLabel.trim()) {
     state.sourceLabel = payload.sourceLabel.trim();
   }
+  state.coverage = normalizeAisCoverage(payload?.coverage);
+  state.sources = normalizeAisSources(payload?.sources);
+  state.attribution = typeof payload?.attribution === 'string' && payload.attribution.trim()
+    ? payload.attribution.trim().slice(0, 400)
+    : null;
+  syncCoverageOutline(viewer);
   state.nextAttemptAt = Number(payload?.nextAttemptAt) || null;
   state.lastMessageAt = snapshot.lastMessageAt;
   state.rawRowCount = snapshot.rawRowCount;
@@ -952,10 +991,88 @@ function applyAisFeedSnapshot(viewer, payload) {
   return { reconciled: true, ...snapshot };
 }
 
+/** Stable scene-entity id for the keyless AIS coverage outline. */
+const AIS_COVERAGE_OUTLINE_ID = 'ais-keyless-coverage-outline';
+
+/**
+ * Show a subtle rectangle outline around the keyless Digitraffic coverage
+ * extent while that feed is active and the layer is enabled, so panning to the
+ * Gulf of Mexico / Red Sea / South China Sea shows where ships are expected
+ * instead of an unexplained empty globe. No-op for the keyed AISStream path.
+ * @param {Cesium.Viewer|null} viewer
+ */
+function syncCoverageOutline(viewer = state.viewer) {
+  const entities = viewer?.entities;
+  if (!entities) return;
+  const wanted = state.enabled
+    && keylessCoverageRegion(state.coverage) === VESSEL_COVERAGE_EXTENT.region;
+  try {
+    const existing = entities.getById?.(AIS_COVERAGE_OUTLINE_ID)
+      || state.coverageOutline;
+    if (!wanted) {
+      if (existing) entities.remove(existing);
+      state.coverageOutline = null;
+      return;
+    }
+    if (existing) {
+      state.coverageOutline = existing;
+      return;
+    }
+    const [west, south, east, north] = coverageExtentDegrees(VESSEL_COVERAGE_EXTENT);
+    state.coverageOutline = entities.add({
+      id: AIS_COVERAGE_OUTLINE_ID,
+      name: `Keyless AIS coverage — ${VESSEL_COVERAGE_EXTENT.region} only`,
+      rectangle: {
+        coordinates: Cesium.Rectangle.fromDegrees(west, south, east, north),
+        fill: false,
+        outline: true,
+        outlineColor: Cesium.Color.fromCssColorString('#f2c14e').withAlpha(0.7),
+        outlineWidth: 2,
+        height: 0,
+      },
+    });
+  } catch (error) {
+    console.warn('[Data:ais-live-vessels] coverage outline failed', error);
+    state.coverageOutline = null;
+  }
+}
+
+function removeCoverageOutline() {
+  const entities = state.viewer?.entities;
+  try {
+    const existing = (entities?.getById?.(AIS_COVERAGE_OUTLINE_ID)) || state.coverageOutline;
+    if (existing && entities) entities.remove(existing);
+  } catch (error) {
+    console.warn('[Data:ais-live-vessels] coverage outline cleanup failed', error);
+  }
+  state.coverageOutline = null;
+}
+
+/**
+ * Camera geographic position as `{ lat, lon }` degrees for the coverage
+ * boundary check, or null when no viewer/camera exists yet.
+ * @returns {{lat: number, lon: number}|null}
+ */
+function aisCameraView() {
+  const cartographic = state.viewer?.camera?.positionCartographic;
+  if (!cartographic) return null;
+  const lat = Cesium.Math.toDegrees(cartographic.latitude);
+  const lon = Cesium.Math.toDegrees(cartographic.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  return { lat, lon };
+}
+
 function liveApiUrl() {
   const base = import.meta.env?.VITE_AIS_LIVE_API_URL || DEFAULT_API_URL;
   const url = new URL(base, window.location.origin);
   url.searchParams.set('maxRows', String(renderRowLimit()));
+  // Send the viewer's region so the Open Waters subscription (and the Pelyr
+  // REST box) follows the camera instead of staying on the default region.
+  const view = aisCameraView();
+  if (view) {
+    url.searchParams.set('lat', view.lat.toFixed(2));
+    url.searchParams.set('lon', view.lon.toFixed(2));
+  }
   return url.toString();
 }
 
@@ -1745,7 +1862,7 @@ function registerSelectedContext(record) {
       id: `ais-${record.mmsi}`,
       layerId: 'ais-live-vessels',
       layerName: 'Live AIS Vessels',
-      source: 'AISStream',
+      source: 'Live AIS',
       label: displayVesselName(record),
       latitude: record.lat,
       longitude: record.lon,
@@ -1956,6 +2073,11 @@ function resetState() {
   state.lastMessageAt = null;
   state.rawRowCount = 0;
   state.acceptedRowCount = 0;
+  state.sourceLabel = null;
+  state.coverage = null;
+  state.sources = [];
+  state.attribution = null;
+  state.coverageOutline = null;
   state.sessionId = ++_aisSessionSequence;
   state.firstConnectPhase = 'idle';
   state.firstConnectStartedAt = null;

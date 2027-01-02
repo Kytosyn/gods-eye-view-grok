@@ -278,6 +278,24 @@ export default defineConfig(({ command, isPreview, mode }) => {
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Vercel's node-file-trace only sees static imports; the Open
+            // Waters AIS proxy loads `ws` lazily through createRequire(), so a
+            // deployment without it reported "unsupported" and returned zero
+            // vessels. `ws` is now also imported statically in
+            // gev/vite.config.js and noExternals bundles it into the function
+            // chunk, so the Vercel /var/task layout (no repo node_modules
+            // above the function dir) resolves the transport.
+            noExternals: ["ws"],
+            // Vercel's default function wall is 10 s; the keyless /api/opensky
+            // proxy bounds its own upstreams to 4.5 s + 3 s, and Overpass can
+            // legitimately take 15–25 s on a cold mirror. 30 s gives both room
+            // (written to .vc-config.json maxDuration; still keyless, no paid
+            // plan features used).
+            vercel: {
+              functions: {
+                maxDuration: 30,
+              },
+            },
             // The versioned Cesium tree is content-stable for a given Cesium
             // release, so the deployment can keep it in the browser/CDN cache
             // for a year. Emitted as a `headers` route ahead of the filesystem

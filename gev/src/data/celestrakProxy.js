@@ -44,7 +44,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { gevCacheDir } from './cacheRoot.js';
-import { userAgent } from './outboundIdentity.js';
+import { guardKeylessProxy, makeKeylessProxyLimiter } from './keylessProxyGuard.js';
 import { edgeCacheControl } from './proxyHttp.js';
 import { TLE_FALLBACK_SNAPSHOT, TLE_FALLBACK_TLES } from './tleFallbackBundle.js';
 
@@ -60,10 +60,11 @@ const THROTTLE_LAST_DOWNLOAD_RE = /at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC/
 export const TLE_UPSTREAM_URL = 'https://celestrak.org/NORAD/elements/gp.php';
 /**
  * Outbound User-Agent for CelesTrak — `GodsEyeView/0.1 (celestrak-proxy;
- * +<Kytosyn repo>)` built by the shared outboundIdentity module so the repo
- * URL is never hard-coded a second time.
+ * +<Kytosyn repo>)`. Same shape as GEOCODE_USER_AGENT / DIGITRAFFIC_USER_AGENT
+ * on main; when the shared outboundIdentity module (open PR #10) lands this
+ * folds into `userAgent('celestrak-proxy')`.
  */
-export const TLE_UPSTREAM_USER_AGENT = userAgent('celestrak-proxy');
+export const TLE_UPSTREAM_USER_AGENT = 'GodsEyeView/0.1 (celestrak-proxy; +https://github.com/Kytosyn/gods-eye-view-grok)';
 
 /** Edge cache lifetimes: live TLEs for the full cache TTL, degraded shorter. */
 export const LIVE_CACHE_CONTROL = edgeCacheControl({
@@ -179,23 +180,32 @@ export function createCelestrakProxy({
   }
 
   /** Bundled snapshot entry for the group, if one was committed. */
-  function fallbackEntry(group) {
+  function fallbackEntry(group, nowMs) {
     const body = fallback?.tles?.[group];
     if (typeof body !== 'string' || !body.length) return null;
-    return { body, fetchedAt: fallback?.snapshot?.fetched_at || 'unknown' };
+    const fetchedAt = fallback?.snapshot?.fetched_at || 'unknown';
+    const fetchedMs = Date.parse(fetchedAt);
+    const ageSeconds = Number.isFinite(fetchedMs)
+      ? Math.max(0, Math.round((nowMs - fetchedMs) / 1000))
+      : undefined;
+    return { body, fetchedAt, ageSeconds };
   }
 
   return {
     name: 'celestrak-proxy',
     configureServer(server) {
+      // Per-mount rate limit (keylessProxyGuard): 60/min per client, 300/min
+      // global, mirroring every other keyless proxy mount.
+      const rateLimiter = makeKeylessProxyLimiter('/api/celestrak');
       server.middlewares.use('/api/celestrak', async (req, res) => {
+        if (!guardKeylessProxy('/api/celestrak', req, res, rateLimiter)) return;
         const group = String(req.url || '').replace(/^\//, '').split('?')[0];
         if (!/^[a-z0-9-]+$/i.test(group)) {
           res.writeHead(400, { 'Content-Type': 'text/plain', 'Cache-Control': NO_STORE });
           res.end('invalid group');
           return;
         }
-        const send = (status, body, cacheStatus, { cacheControl = NO_STORE, snapshot } = {}) => {
+        const send = (status, body, cacheStatus, { cacheControl = NO_STORE, snapshot, ageSeconds } = {}) => {
           // Guard against a double-send (e.g. a throw AFTER a response already
           // went out routing into the catch's send): writeHead after headersSent
           // throws "Cannot set headers after they are sent".
@@ -206,6 +216,11 @@ export function createCelestrakProxy({
             'x-tle-cache': cacheStatus,
           };
           if (snapshot) headers['x-tle-snapshot'] = snapshot;
+          // Honest age of degraded bodies: seconds since the bundled snapshot
+          // was fetched (BUNDLED-FALLBACK) or since the stale cache entry was
+          // written (STALE-ERROR). The browser turns this into the layer's
+          // "stale / snapshot N old" label instead of claiming "just now".
+          if (Number.isFinite(ageSeconds)) headers['x-tle-age-seconds'] = String(Math.max(0, Math.round(ageSeconds)));
           res.writeHead(status, headers);
           res.end(body);
         };
@@ -225,14 +240,18 @@ export function createCelestrakProxy({
           // nothing (caller emits the honest 502).
           const serveDegraded = () => {
             if (entry) {
-              send(200, entry.body, 'STALE-ERROR', { cacheControl: DEGRADED_CACHE_CONTROL });
+              send(200, entry.body, 'STALE-ERROR', {
+                cacheControl: DEGRADED_CACHE_CONTROL,
+                ageSeconds: (nowMs - entry.at) / 1000,
+              });
               return true;
             }
-            const bundled = fallbackEntry(group);
+            const bundled = fallbackEntry(group, nowMs);
             if (bundled) {
               send(200, bundled.body, 'BUNDLED-FALLBACK', {
                 cacheControl: DEGRADED_CACHE_CONTROL,
                 snapshot: bundled.fetchedAt,
+                ageSeconds: bundled.ageSeconds,
               });
               return true;
             }

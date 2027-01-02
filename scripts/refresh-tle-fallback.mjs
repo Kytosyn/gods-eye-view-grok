@@ -34,7 +34,6 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { userAgent } from "../gev/src/data/outboundIdentity.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TLE_DIR = path.join(REPO_ROOT, "gev/src/data/tleFallback");
@@ -44,7 +43,7 @@ export const FALLBACK_GROUPS = ["stations", "visual", "gps-ops", "glo-ops", "gal
 export const NOT_BUNDLED_GROUPS = ["starlink", "active"];
 const SOURCE_BASE = "https://celestrak.org/NORAD/elements/gp.php";
 const SOURCE_PATTERN = `${SOURCE_BASE}?GROUP=<group>&FORMAT=tle`;
-const USER_AGENT = userAgent("celestrak-proxy");
+const USER_AGENT = "GodsEyeView/0.1 (celestrak-proxy; +https://github.com/Kytosyn/gods-eye-view-grok)";
 const FETCH_TIMEOUT_MS = 25_000;
 const BETWEEN_REQUESTS_MS = 1_000;
 

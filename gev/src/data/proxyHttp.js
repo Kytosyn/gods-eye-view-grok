@@ -9,6 +9,7 @@
  *
  * @module proxyHttp
  */
+import { isIP } from 'node:net';
 
 /** Ordered list of Overpass API mirrors; tried sequentially on failure/rate-limit. */
 export const OVERPASS_UPSTREAMS = [
@@ -56,13 +57,114 @@ export function makeRateLimiter({ windowMs, max, globalMax }) {
 }
 
 /**
- * Client key for rate limiting. Uses the real socket peer address only — we do
- * NOT trust X-Forwarded-For (client-controlled; a rotating value would mint fresh
- * quota and grow the limiter map). This is a localhost dev proxy, so the socket
- * address is the real client.
+ * Client key for rate limiting — deployment-aware.
+ *
+ * - On a deployed Vercel function (`VERCEL` set) the socket peer is the Vercel
+ *   edge, identical for every viewer, so keying on it would collapse every
+ *   viewer into one bucket and turn `max` (per client) into a site-wide cap.
+ *   There we key on the client IP the platform sets at the edge.
+ * - Everywhere else (Vite dev/preview, localhost, tests, a locally run
+ *   function without the platform in front) the socket peer address IS the
+ *   real client, so it stays the key.
+ * - No trustworthy header on the deployed host → fall back to the socket key
+ *   (never a constant or empty string shared across every viewer's identity).
+ *
+ * `env` is injectable so tests can flip the deployed/local branch explicitly.
  */
-export function clientKey(req) {
-  return String(req.socket?.remoteAddress || 'local');
+export function clientKey(req, env = process.env) {
+  const forwarded = vercelClientIp(req, env);
+  if (forwarded) return forwarded;
+  return socketClientKey(req);
+}
+
+/**
+ * Headers Vercel sets at the edge with the client IP, in preference order.
+ *
+ * `x-vercel-forwarded-for` is the Vercel-specific copy of the client IP (it
+ * survives an upstream proxy rewriting `x-forwarded-for`); `x-real-ip` is the
+ * single-address equivalent Vercel writes per request. Vercel OVERWRITES both
+ * at its edge (docs: "we overwrite the X-Forwarded-For header and do not
+ * forward external IPs … to prevent IP spoofing"), so a value a client sends
+ * is discarded before the function runs and a spoofed header cannot mint fresh
+ * quota. `x-forwarded-for` itself is never read: it is the generic
+ * client-supplied header, and the left-most entry in particular is whatever
+ * the caller put there.
+ */
+export const VERCEL_CLIENT_IP_HEADERS = Object.freeze(['x-vercel-forwarded-for', 'x-real-ip']);
+
+/** True when running inside a deployed Vercel function. */
+export function isVercelRuntime(env = process.env) {
+  return Boolean(env && env.VERCEL);
+}
+
+/**
+ * Plain socket peer address. Correct for localhost/dev where no proxy sits in
+ * front; on Vercel it is the shared edge address (see {@link clientKey}).
+ */
+export function socketClientKey(req) {
+  return String(req?.socket?.remoteAddress || 'local');
+}
+
+/** Read one header from a node `req.headers` object or a Fetch `Headers`. */
+function readHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  if (typeof headers.get === 'function') return headers.get(name) ?? undefined;
+  const value = headers[name] ?? headers[name.toLowerCase()] ?? headers[name.toUpperCase()];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Canonicalise one address candidate to an IPv4/IPv6 key, or `''` when the
+ * value is not an IP address (such a value is never used as a key).
+ */
+function canonicalAddress(raw) {
+  let value = String(raw).trim().replace(/^"(.*)"$/, '$1').trim();
+  // Bracketed IPv6, optionally with a port: [2001:db8::1]:443
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(value);
+  if (bracketed) value = bracketed[1];
+  // Bare IPv4 with a port: 203.0.113.7:443
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(value)) value = value.slice(0, value.lastIndexOf(':'));
+  // Drop an IPv6 zone index (fe80::1%eth0) — not part of the address.
+  const zone = value.indexOf('%');
+  if (zone !== -1) value = value.slice(0, zone);
+  const family = isIP(value);
+  if (family === 4) return value;
+  if (family === 6) {
+    // Same viewer must not land under two keys: ::ffff:203.0.113.7 → 203.0.113.7.
+    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(value);
+    return mapped ? mapped[1] : value.toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Parse a platform client-IP header value into a canonical address, or `''`.
+ * The platform writes a single address; if a list is ever present the
+ * right-most entry (the hop closest to the edge) wins, never the left-most
+ * client-supplied one.
+ */
+export function normalizeClientIp(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const parts = raw.split(',');
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const address = canonicalAddress(parts[i]);
+    if (address) return address;
+  }
+  return '';
+}
+
+/**
+ * Client IP from Vercel's platform-set headers. Returns `''` off Vercel (the
+ * headers are client-controlled there) or when no header carries an address.
+ */
+export function vercelClientIp(req, env = process.env) {
+  if (!isVercelRuntime(env)) return '';
+  const headers = req?.headers;
+  for (const name of VERCEL_CLIENT_IP_HEADERS) {
+    const address = normalizeClientIp(readHeader(headers, name));
+    if (address) return address;
+  }
+  return '';
 }
 
 /**

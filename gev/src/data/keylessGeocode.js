@@ -20,11 +20,8 @@
  * @module keylessGeocode
  */
 
-import { OUTBOUND_USER_AGENT } from './outboundIdentity.js';
-
 export const GEOCODE_ATTRIBUTION = '© OpenStreetMap contributors (ODbL 1.0)';
-// Single outbound identity (outboundIdentity.js): Kytosyn repo UA, no duplicate literal.
-export const GEOCODE_USER_AGENT = OUTBOUND_USER_AGENT;
+export const GEOCODE_USER_AGENT = 'GodsEyeView/0.1 (+https://github.com/Kytosyn/gods-eye-view-grok)';
 
 export const NOMINATIM_SEARCH_URL = 'https://nominatim.openstreetmap.org/search';
 export const NOMINATIM_REVERSE_URL = 'https://nominatim.openstreetmap.org/reverse';

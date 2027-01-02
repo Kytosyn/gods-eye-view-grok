@@ -84,7 +84,8 @@ Shipped in this stage (keyless-first, public data only):
   `locations.js::searchAndFlyTo` (view-biased), `annotationResolver.js::
   geocodePlace` and the voice geocode/reverse helpers in `gevActions.js` — all
   fall back to `/api/geocode` only when no Google key is configured. Added
-  `geocode-osm` + updated `aisstream` attribution entries in `dataCredits.js`.
+  `geocode-osm` + updated AIS attribution entries (`openwaters`, `digitraffic`,
+  `pelyr`) in `dataCredits.js`.
 - **Keyless vessel / tanker tracking** — `gev/src/data/digitrafficAis.js` +
   `/api/ais-live` now serves Fintraffic Digitraffic open AIS (Baltic Sea,
   CC BY 4.0, no key/sign-up) when `AISSTREAM_API_KEY` is absent, in the same
@@ -144,9 +145,10 @@ Acceptance checks:
   absent. Add a `/api/geocode` proxy over Nominatim (already used for regional
   brief) with Overpass/Photon fallback, used when no Google key is present.
 - **Vessel / tanker tracking (mandate item)** works on the public deployment:
-  either a keyless public AIS feed, or AISStream with an operator-provided key
-  and an honest "vessel feed not configured" state in the UI. Currently the
-  layer is entirely dark keyless (503 `missing-key`).
+  multi-source AIS — keyless Digitraffic (Baltic Sea, always on), Open Waters
+  AIS for the viewer's region when `OPENWATERS_API_TOKEN` is configured (free
+  personal plan, bounded to 400 sq deg), and Pelyr (opt-in via `PELYR_ENABLED=1`).
+  One failing source never takes the others down.
 - Active fires (NASA FIRMS) either keyed by operator or visibly marked
   unavailable keyless — no silent failure.
 - Product chrome is the product's own: no sandbox branding injector, no
@@ -205,16 +207,22 @@ Still open after Stage 2:
 - CI workflow has not run on GitHub yet (it runs on the first push).
 - Deploy to Vercel (Stage 3).
 
-CoS review cycle 3 — CelesTrak cold-instance fallback (1 Jan 2027, card
-`t_fe0ce3de`, branch `bot/t_fe0ce3de`). The branch is stacked only on PR #10
-(`bot/t_a2ce1ffe`, shared outbound identity); PR #8's globe-smoke work
-(`1bcb2f3`, `bot/t_01991f70`) is not part of this branch — it was reverted, so
-the PR diff carries no `scripts/globe-smoke*` changes.
+CoS review cycle 3 — CelesTrak cold-instance fallback (card `t_fe0ce3de`, branch
+`bot/t_fe0ce3de`, PR #11). Restacked onto `main` `98050ae` on 2 Jan 2027 (card
+`t_3e4664ab`) with a merge commit (`git merge origin/main`, never a force-push):
+the branch carries **no** stacked PR — PR #8's globe-smoke work and PR #10's
+`outboundIdentity.js` are both absent, so the diff against `main` is the
+CelesTrak work only. PR #10 (shared outbound User-Agent) is still open; when it
+lands, `TLE_UPSTREAM_USER_AGENT` in `celestrakProxy.js` and the literal in
+`scripts/refresh-tle-fallback.mjs` fold into `userAgent('celestrak-proxy')`.
 
 Mandate risk: a cold serverless instance (empty `os.tmpdir()/gev-cache`) on a
 throttled egress IP answered `502 celestrak fetch failed and no cache available`
 and the satellite layer went empty. CelesTrak answers 403 for any GP group the
-IP downloaded in the previous 2 h (shared Vercel egress IPs hit this constantly).
+IP downloaded in the previous 2 h (shared Vercel egress IPs hit this constantly),
+and went fully HTTP 500 on 2 Jan 2027 ~02:45 UTC — production served
+`502 {"error":"celestrak fetch failed and no cache available"}` (3/3) and the
+layer row read `UNAVAILABLE · CelesTrak · CelesTrak unreachable`.
 
 What shipped:
 
@@ -234,20 +242,32 @@ What shipped:
   without touching existing files.
 - **Not bundled**: `starlink` (dense shell, ~1.76 MB / 10,495 TLEs live) and
   `active` (~2.64 MB / 15,698 TLEs live) — too heavy for the deployed function.
-  A throttled cold instance for those returns an honest 502 (`x-tle-cache: NONE`,
-  `Cache-Control: no-store`, body `celestrak upstream throttled and no cache or
-  bundled snapshot available for group "<group>"`). `rocketLaunches.js` already
-  catches the failed `active` lookup and keeps the launches layer.
+  A throttled/unreachable cold instance for those returns an honest 502
+  (`x-tle-cache: NONE`, `Cache-Control: no-store`, body `celestrak upstream
+  throttled and no cache or bundled snapshot available for group "<group>"`).
+  `rocketLaunches.js` already catches the failed `active` lookup and keeps the
+  launches layer.
 - **`celestrakProxy()` extracted** to `gev/src/data/celestrakProxy.js`
   (`createCelestrakProxy({ fetchImpl, now, cacheDir, fallback, log })`,
   registered from `gevProxyPlugins()`), fallback order: fresh cache (`HIT`) →
   refresh (`MISS`) → stale cache (`STALE-ERROR`) → bundled snapshot
   (`BUNDLED-FALLBACK`, plus `x-tle-snapshot: <fetched_at>`) → 502 (`NONE`).
-- **Outbound User-Agent** — `gev/src/data/celestrakProxy.js` and
-  `scripts/refresh-tle-fallback.mjs` build the CelesTrak `User-Agent` with
-  `userAgent('celestrak-proxy')` from `gev/src/data/outboundIdentity.js`
-  (`GodsEyeView/0.1 (celestrak-proxy; +<Kytosyn repo>)`): no upstream-repo URL
-  and no second hard-coded User-Agent literal remain in `gev/src` or `scripts`.
+  The extracted module carries the `/api/celestrak` 60/min + 300/min
+  `keylessProxyGuard` limiter that main's inline handler had (the 61st request
+  from one client is a 429, `keylessProxyGuard.test.mjs` passes).
+- **Honest age/staleness label** — degraded 200s carry `x-tle-age-seconds`
+  (seconds since the snapshot `fetched_at` for `BUNDLED-FALLBACK`, since the
+  cache entry was written for `STALE-ERROR`; absent on live `HIT`/`MISS`).
+  `gev/src/data/tleFreshness.js` (pure, unit-tested) classifies those headers
+  and `satellites.js` surfaces one label in `getStats()` (`status: 'fallback'`
+  or `'stale'`, `error`, `tleFallback`, `tleAgeSeconds`, `tleSnapshot`), which
+  the layer control renders as e.g. `FALLBACK · CelesTrak · bundled TLE snapshot
+  from 2026-12-31 23:49 UTC (27 h 1 min old)` — never `just now` for a snapshot.
+- **Outbound User-Agent** — `TLE_UPSTREAM_USER_AGENT` in
+  `gev/src/data/celestrakProxy.js` (and the same string in
+  `scripts/refresh-tle-fallback.mjs`) is `GodsEyeView/0.1 (celestrak-proxy;
+  +https://github.com/Kytosyn/gods-eye-view-grok)`: the upstream author's repo
+  URL is gone from the CelesTrak path.
 - **Throttle handling** — an upstream 403 whose whitespace-collapsed body
   matches "has not updated since your last successful download" (CelesTrak wraps
   the sentence at ~70 columns) sets a per-group backoff until the last-download
@@ -264,32 +284,35 @@ What shipped:
   Other keyless proxies audited: OpenSky is deliberately `no-store` (credits /
   auth), Overpass `public, max-age=15`, launches `public, max-age=900`, GBFS
   per-endpoint — left unchanged.
-- **Tests** — `gev/src/data/celestrakProxy.test.mjs` (9 HTTP-level tests behind
+- **Tests** — `gev/src/data/celestrakProxy.test.mjs` (10 HTTP-level tests behind
   a real `node:http` server, stubbed fetch, injected clock, temp disk cache, no
   live network):
   1. `normal refresh: 200 MISS with Cache-Control s-maxage, then HIT with no second upstream fetch`
   2. `disk cache persists across instances: a second proxy on the same cache dir serves HIT with no upstream call`
   3. `throttled 403 with no cache → 200 BUNDLED-FALLBACK with x-tle-snapshot and the bundled TLEs`
-  4. `throttled 403 backs the group off instead of retrying: requests inside the 2 h window serve the snapshot, after it upstream is tried again`
-  5. `non-throttle upstream failure (HTTP 500) with no cache still serves the bundled snapshot`
-  6. `throttled 403 with a stale cache entry → 200 STALE-ERROR serving the cached TLEs`
-  7. `throttled 403 for an unbundled group (starlink) with no cache → 502, x-tle-cache NONE, honest message`
-  8. `unknown group with a plain 403 and no snapshot → 502 and no upstream retry during the backoff`
-  9. `invalid group names return 400 and never fetch upstream`
+  4. `degraded 200s carry an honest age header: BUNDLED-FALLBACK from the snapshot fetched_at, STALE-ERROR from the cache entry`
+  5. `throttled 403 backs the group off instead of retrying: requests inside the 2 h window serve the snapshot, after it upstream is tried again`
+  6. `non-throttle upstream failure (HTTP 500) with no cache still serves the bundled snapshot`
+  7. `throttled 403 with a stale cache entry → 200 STALE-ERROR serving the cached TLEs`
+  8. `throttled 403 for an unbundled group (starlink) with no cache → 502, x-tle-cache NONE, honest message`
+  9. `unknown group with a plain 403 and no snapshot → 502 and no upstream retry during the backoff`
+  10. `invalid group names return 400 and never fetch upstream`
+  plus `gev/src/data/tleFreshness.test.mjs` (6 tests: age parsing/format,
+  snapshot UTC formatting, header classification, summary precedence, and that
+  `layerFeedState()` reads the label as `fallback`/`stale`, never `nominal`).
 
-Verified (1 Jan 2027, branch `bot/t_fe0ce3de`; `origin/main` `585216a` + PR #10
-`bot/t_a2ce1ffe` `d908706` merged in, PR #8's `1bcb2f3` reverted):
+Verified (2 Jan 2027, branch `bot/t_fe0ce3de` rebased by merge onto
+`origin/main` `98050ae`, PR #10 de-stacked, build present):
 
 | Check | Result |
 |---|---|
-| live upstream from CT100 | `stations`…`geo` 200; `starlink` / `active` 403 "GP data has not updated since your last successful download…" (per-IP 2 h throttle) |
-| built function `:8090` (this head, clean `GEV_CACHE_DIR`), `GET /api/celestrak/stations` | 200, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`, `x-tle-cache: MISS`, 11 TLEs; second request `x-tle-cache: HIT` — the request went out with the shared `GodsEyeView/0.1 (celestrak-proxy; +<Kytosyn repo>)` User-Agent and CelesTrak answered 200 |
-| built function `:8090`, `node scripts/api-smoke.mjs` | **14/15 pass** — `api_celestrak_satellites` 200 (11 TLE lines), `api_geocode_keyless_search` 200 (nominatim), `api_overpass` 200, `api_opensky_aircraft` 200 (6323 states); only `cesium_static_assets` fails because `srvx --static` does not apply `.vercel/output/config.json` header routes (known; dev and Vercel pass) |
-| `BUNDLED-FALLBACK` 200 + `x-tle-snapshot`; `STALE-ERROR`; honest 502 for `starlink`/`active` | covered by the in-process tests (stubbed 403 + empty cache); during the live run CelesTrak throttled only the two unbundled groups and answered 200 for the six bundled ones |
-| `npm test` (build present, post-merge) | **pass — 356 tests, 352 pass, 0 fail, 4 skipped** (scripts 197 / 193 pass / 4 skipped; gev 104 pass incl. the 5 `outboundIdentity.test.mjs`; ts 55 pass) |
-| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact 18/18) |
-| `node --test gev/src/data/outboundIdentity.test.mjs` | **5/5 pass** — no `bilawalsidhu` URL in `gev/src`, `server` or `scripts`; the Kytosyn repo URL literal appears only in `outboundIdentity.js` and `scripts/check-deploy-artifact.mjs` |
-| browser smoke | `scripts/globe-smoke.mjs` is main's 13-check suite on this branch (PR #8's 18-check upgrade is not included); not re-run in this card |
+| `npm test` (`env -u FIRMS_MAP_KEY`) | **pass — 465 tests, 461 pass, 0 fail, 4 skipped** (scripts 206 / 202 pass / 4 skipped; gev 193 pass; ts 66 pass) |
+| `npm run typecheck` / `npm run lint` / `npm run build` / `npm run check:deploy` | pass (0 errors, 0 warnings; deploy artifact **19/19**) |
+| built function `:8097` (`VERCEL=1 srvx --prod`, clean `GEV_CACHE_DIR`), live upstream, `GET /api/celestrak/stations` | 200 `x-tle-cache: MISS`, 11 TLEs, `cache-control: public, max-age=600, s-maxage=21600, stale-while-revalidate=86400`; second request `HIT` |
+| built function `:8098`, CelesTrak simulated unreachable (fetch shim answering 500 for `celestrak.org`), clean cache | `stations` / `geo` 200 `x-tle-cache: BUNDLED-FALLBACK`, `x-tle-snapshot: 2026-12-31T23:49:13.190Z`, `x-tle-age-seconds: 97225`, `cache-control: public, max-age=120, s-maxage=600, stale-while-revalidate=3600` (11 / 548 TLE lines); `starlink` 502 `x-tle-cache: NONE`, `cache-control: no-store` |
+| browser on the built function, CelesTrak unreachable | satellites row `FALLBACK · CelesTrak · bundled TLE snapshot from 2026-12-31 23:49 UTC (27 h 1 min old)`, count **801**, chip class `feed-fallback`, all 6 groups `BUNDLED-FALLBACK`, 0 console errors |
+| browser on the built function, live upstream | satellites row `CelesTrak · just now`, count **803**, `getStats().status: nominal`, no fallback label |
+| `BUNDLED-FALLBACK` 200 + `x-tle-snapshot`; `STALE-ERROR`; honest 502 for `starlink`/`active` | covered by the in-process tests (stubbed 403/500 + empty cache) and the built-function outage run above |
 
 ### Stage 2 — Tests (acceptance checks)
 - `npm test` green on a clean clone.
@@ -517,6 +540,65 @@ Acceptance checks:
   `npm run build`) — config routes, Cesium bundle ≥ 20 MiB, SSR entrypoint, and
   the `GET /` + `/api/geocode` + `/api/firms` contract on the booted function
   with no runtime writes to the checkout or deployment tree.
+- Every keyless upstream proxy mount is rate limited (CoS review cycle 2,
+  card `t_ad7a76e6`) — see the table below.
+
+#### Keyless proxy rate limits (card `t_ad7a76e6`)
+
+`gev/src/data/keylessProxyGuard.js` holds `KEYLESS_PROXY_LIMITS` and
+`guardKeylessProxy(mount, req, res, limiter)` (re-exported from
+`gev/vite.config.js`), built on the same `makeRateLimiter` as the geocode /
+Overpass / route proxies. Each mount is a fixed 60 s window: `max` requests per
+viewer, `globalMax` across all viewers so one host cannot starve the rest. The
+bucket key is `clientKey(req)` (`gev/src/data/proxyHttp.js`), which is
+deployment-aware: on a deployed Vercel function (`VERCEL` set) it is the client
+IP the platform writes at the edge — `x-vercel-forwarded-for`, then
+`x-real-ip`, both overwritten by Vercel at its edge so a client cannot supply
+them — because the socket peer there is the shared Vercel edge address for
+every viewer, not the viewer. Everywhere else (Vite dev/preview, tests) the
+socket peer address is the key, exactly as before, and `x-forwarded-for` is
+never read (generic client-supplied header, and its left-most entry is
+whatever the caller sent). With no usable platform header on Vercel the key
+falls back to the socket address rather than a shared constant. Over-limit →
+HTTP 429 `{"error":"rate limit exceeded"}` with `Retry-After: 10`
+(the `/api/geocode` shape); under-limit behaviour and cache headers
+(`X-OpenSky-Cache`, `x-tle-cache`, `X-ADS-B-Cache`, `X-GEV-Cache`) are
+unchanged. On Vercel all invocations share the project's egress IPs, so these
+limits protect the upstream quotas (OpenSky anonymous credits, CelesTrak GP
+update window, adsb.lol, Digitraffic AIS, Re:Earth, GBFS, CCTV, Launch Library
+2) for every viewer.
+
+| Mount | Per viewer / 60 s | Global / 60 s | Upstream |
+|---|---|---|---|
+| `/api/opensky` | 60 | 180 | OpenSky `/states/all` (proxy credit governor still applies) |
+| `/api/celestrak` | 60 | 300 | CelesTrak `gp.php` (6 h cache; update window respected) |
+| `/api/launches` | 60 | 180 | Launch Library 2 |
+| `/api/adsblol/mil` | 60 | 180 | adsb.lol `/v2/mil` |
+| `/api/adsbdb` | 60 | 180 | adsbdb.com callsign/aircraft lookups |
+| `/api/ais-live` | 60 | 180 | multi-source AIS: Open Waters (viewer region) + Digitraffic (Baltic, keyless) + Pelyr (opt-in) |
+| `/api/terrain/heights` | 120 | 400 | Re:Earth point-height lookups |
+| `/api/gbfs` | 60 | 180 | allowlisted GBFS feeds |
+| `/api/cctv` | 60 | 180 | Caltrans / Austin / TfL camera sources + frames |
+| `/api/opensky-track` | 60 | 180 | OpenSky `/tracks/all` (same credit bucket as `/api/opensky`) |
+| `/api/adsblol/trace` | 60 | 180 | adsb.lol trace (same upstream as `/api/adsblol/mil`) |
+
+The two track-backfill mounts are not in the original 9-mount ask but hit the
+same credit-limited upstreams, so they carry the same limits rather than being
+a bypass. CelesTrak is 60/min rather than the suggested 120/min (globalMax 300
+keeps the suggested 5:1 ratio): a cold browser load fetches the six groups once
+and the proxy caches them for 6 h, so 60/min is still generous, and it keeps
+the 65-request acceptance loop (`seq 1 65`) tripping 429 at request 61. Tests:
+`gev/src/data/keylessProxyGuard.test.mjs` (18 deterministic
+tests — table, guard 429 shape, `globalMax` backstop, HTTP-level proof
+against the real collected handlers for `/api/opensky`, `/api/celestrak`,
+`/api/ais-live` plus every other listed mount, and the deployment-aware key:
+`VERCEL=1` puts two viewers with different `x-real-ip` in different buckets
+(viewer A's 61st → 429, viewer B still 200), gives 70 distinct viewers 70
+buckets on one peer socket, keeps a viewer rotating `x-forwarded-for` in one
+bucket, and leaves `VERCEL` unset identical to the socket-key behaviour).
+Still unthrottled and out of this table: `/api/radio`
+(radio-browser.info directory) and `/api/tomtom` (keyless, already under its
+own daily budget governor).
 
 ### Stage 4 — Docs
 
@@ -616,23 +698,60 @@ source is rarely reached live on the running server; its path is covered by the
 unit tests. Wikipedia opensearch descriptions are often empty, so the REST
 summary supplies them for the top 3 rows.
 
+### Cycle 4 — auth de-platforming, card t_890dbbc4
+
+The auth layer no longer carries the upstream platform's live-preview broker
+scaffold; the public tree is neutral and fail-closed:
+
+- **Removed** `src/lib/auth/preview.ts` (committed live-preview OAuth client
+  secret and client id, the default issuer and the sandbox host allowlist) and
+  every default that referenced it. The tree carries no secret, token or
+  credential string. Note: the removed preview secret is still in older git
+  history — revoke/rotate that preview client upstream if it is still live.
+- **Fail-closed auth**: sign-in is configured only when `VITE_AUTH_ENABLED=true`
+  **and** the deployer supplies `AUTH_ISSUER`, `AUTH_CLIENT_ID` and
+  `AUTH_CLIENT_SECRET`. Missing any one leaves auth off (dev user, or
+  fail-closed reject when `DATABASE_URL` is set). Predicate lives in
+  `src/lib/auth/config.ts` and is mirrored by `scripts/check-auth-invariant.mjs`.
+  The host sandbox allowlist and the sandbox-hostname client branch are gone;
+  the dynamic baseURL trusts loopback hosts only, and the popup/bearer flow is
+  keyed off being in an iframe instead of a hostname.
+- **Neutral names**: providers are `google` / `x` (`AUTH_PROVIDERS`), session and
+  bearer cookies/keys are `__Host-app-auth.*` / `app-auth.*`, the popup message
+  source is `app-auth-popup`, the gate provider is `gate` and its account issuer
+  is the resolved gate issuer or `AUTH_ISSUER` (no hardcoded platform issuer).
+- **Build flag moved**: `app-env.json` (`{"VITE_AUTH_ENABLED":"false"}`) now sits
+  at the repo root; the `.grok/` directory is no longer tracked and the
+  `.gitignore` exception for it is gone.
+- **Gate**: `scripts/brand-check.mjs` (`findPlatformMentions`) scans the repo
+  outside `docs/` and attribution files for the removed platform auth tokens;
+  `scripts/brand-check.test.mjs` asserts zero hits and unit-tests the scanner.
+
+Verified (1 Jan 2027, card t_890dbbc4): `npm run typecheck`, `npm run lint`,
+`npm run build`, `npm run check:deploy` (18/18) and `npm test` (352 tests, 348
+pass, 4 skipped, 0 fail; build present so `built-chrome` ran 2/2) all pass;
+`git grep -nE 'grok\.com|auth\.grok\.me|grok-sandbox|grok_preview|grok-auth|GROK_AUTH'`
+matches only this ROADMAP history note.
+
 ## Current gaps (as of 2027-01-01)
 
-1. **No README, no docs/, no root LICENSE, no CI.** `gev/LICENSE` is the only
-   licence text; code comments cite `docs/DATA_SOURCES.md`,
-   `docs/pre-ship-audit-2026-07-01.md` and others that are not in this repo.
-2. **`npm test` fails on a clean clone (16/195).** Failures are all tests that
-   expect sandbox-only files not committed here: `.grok/app-env.json`,
-   `.grok/skills/og/references`, and template/agent-doc checks
-   (`scripts/*.test.mjs`). Tests also pin template-shipped behaviour this app
-   has replaced.
+1. **Docs (CoS review cycle 7, card `t_1c391c47`).** Root `README.md`,
+   `docs/DATA_SOURCES.md` and `docs/ARCHITECTURE.md` added; stale `docs/*.md`
+   pointers in code comments removed. Root `LICENSE` is in PR #17; CI
+   (`.github/workflows/ci.yml`) is in the repo. `docs/superpowers/…` and
+   `docs/plans/…` design-note paths cited in a few comments are upstream design
+   notes and are not shipped in this repo.
+2. ~~**`npm test` fails on a clean clone (16/195).**~~ **Fixed in Stage 2** —
+   green on a clean clone: 338 tests, 332 pass, 0 fail, 6 skipped before a
+   build (4 after `npm run build`).
 3. ~~**Keyless search is broken.**~~ **Fixed in Stage 1** — `/api/geocode`
    (Nominatim → Photon → Overpass) + `/api/geocode/reverse`; search, annotation
    geocode and voice reverse-geocode fall back to it when no Google key is set.
 4. ~~**Vessel / tanker tracking is dark keyless.**~~ **Fixed in Stage 1** —
    `/api/ais-live` serves Fintraffic Digitraffic open AIS (Baltic Sea) keyless
-   and keeps AISStream when `AISSTREAM_API_KEY` is set. Coverage is
-   Baltic-only keyless; global coverage still needs the AISStream key.
+   and now aggregates Open Waters AIS (viewer region, `OPENWATERS_API_TOKEN`)
+   and opt-in Pelyr on top of it. Keyless coverage stays Baltic-only; the Open
+   Waters free plan is a bounded region (≤400 sq deg, default Singapore).
 5. ~~**NASA FIRMS active fires dark keyless**~~ **Fixed in Stage 1** — HTTP 200
    `{error:'no_key', keyRequired:true}` keeps "KEY REQUIRED" in the UI without a
    console error.

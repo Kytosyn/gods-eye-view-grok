@@ -33,6 +33,7 @@ import {
 } from './contextStore.js';
 import { holdContinuousRender, releaseContinuousRender } from '../renderGovernor.js';
 import { isExplicitLayerStateOrigin } from './layerState.js';
+import { summarizeTleFreshness, tleResponseFreshness } from './tleFreshness.js';
 
 /**
  * Satellite Orbits — Real-time positions via CelesTrak TLE + SGP4 propagation.
@@ -197,6 +198,12 @@ let _count = 0;
 let _lastUpdate = null;
 /** @type {string|null} Surfaced feed error (e.g. CelesTrak outage) for the layer chip. */
 let _lastError = null;
+/**
+ * Degraded TLE freshness of the rendered catalog (`{ kind, text, ageSeconds,
+ * snapshot }`) when the proxy served the bundled snapshot (BUNDLED-FALLBACK) or
+ * a stale disk cache (STALE-ERROR); null when every group was live.
+ */
+let _tleFreshness = null;
 const _activeUpdateControllers = new Set();
 let _denseLoadController = null;
 
@@ -1634,13 +1641,20 @@ const satellitesLayer = {
       const results = await Promise.all(CATALOG_GROUPS.map(async (groupDef) => {
         try {
           const res = await fetch(`/api/celestrak/${groupDef.path}`, { signal: updateSignal });
-          if (!res.ok) return { ...groupDef, entries: [], ok: false };
+          // Honest freshness of what the proxy served: BUNDLED-FALLBACK and
+          // STALE-ERROR are 200s whose TLEs are older than "now".
+          const freshness = tleResponseFreshness({
+            cacheStatus: res.headers?.get?.('x-tle-cache'),
+            snapshot: res.headers?.get?.('x-tle-snapshot'),
+            ageSeconds: res.headers?.get?.('x-tle-age-seconds'),
+          });
+          if (!res.ok) return { ...groupDef, entries: [], ok: false, freshness };
           const entries = parseTLE(await res.text());
           updateSignal.throwIfAborted();
-          return { ...groupDef, entries, ok: entries.length > 0 };
+          return { ...groupDef, entries, ok: entries.length > 0, freshness };
         } catch (error) {
           if (updateSignal.aborted || error?.name === 'AbortError') throw error;
-          return { ...groupDef, entries: [], ok: false };
+          return { ...groupDef, entries: [], ok: false, freshness: { kind: 'live', snapshot: null, ageSeconds: null } };
         }
       }));
       updateSignal.throwIfAborted();
@@ -1651,12 +1665,17 @@ const satellitesLayer = {
       }
       console.log(`[Data:Satellites] Loaded ${results.map(r => `${r.tag}:${r.entries.length}`).join(' ')}`);
 
+      // Honest age label for degraded TLEs (bundled snapshot / stale cache);
+      // null when every group came from live or fresh-cached data.
+      _tleFreshness = summarizeTleFreshness(results.map((r) => r.freshness));
+
       // CelesTrak outage guard (H3): if EVERY group failed, bail BEFORE clearing.
       // Wiping the collection + catalog here would blank all 838 satellites while
       // the chip still read "just now". Keep the existing (stale) catalog on
       // screen and surface the outage instead — do NOT stamp _lastUpdate.
       if (results.every(r => !r.ok)) {
         _lastError = 'CelesTrak unreachable';
+        _tleFreshness = null; // nothing was served for this refresh
         console.warn('[Data:Satellites] All CelesTrak groups failed — keeping existing catalog, surfacing outage');
         // Re-apply dense mode is skipped (no fresh core catalog); tracking untouched.
         return;
@@ -1820,6 +1839,7 @@ const satellitesLayer = {
     _count = 0;
     _lastUpdate = null;
     _lastError = null;
+    _tleFreshness = null;
     _lastFocusUpdate = 0;
     _activeFocusCount = 0;
     _trackingRefreshEpoch += 1;
@@ -2176,14 +2196,26 @@ const satellitesLayer = {
   },
 
   getStats() {
+    const freshness = _tleFreshness;
+    let status = 'nominal';
+    if (_lastError === 'CelesTrak unreachable') status = 'unavailable';
+    else if (freshness?.kind === 'bundled') status = 'fallback';
+    else if (freshness?.kind === 'stale') status = 'stale';
+    else if (_lastError) status = 'degraded';
+    const error = freshness?.text
+      ? (_lastError ? `${freshness.text}; ${_lastError}` : freshness.text)
+      : _lastError;
     return {
       count: _count,
       lastUpdate: _lastUpdate,
-      stale: false,
-      status: _lastError === 'CelesTrak unreachable'
-        ? 'unavailable'
-        : (_lastError ? 'degraded' : 'nominal'),
-      error: _lastError,
+      stale: freshness?.kind === 'stale',
+      status,
+      error,
+      // Honest degraded-TLE label: present only when the proxy served the
+      // bundled snapshot (BUNDLED-FALLBACK) or a stale cache (STALE-ERROR).
+      tleFallback: freshness?.kind === 'bundled',
+      tleAgeSeconds: freshness?.ageSeconds ?? null,
+      tleSnapshot: freshness?.snapshot ?? null,
     };
   },
 };
