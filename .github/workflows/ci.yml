@@ -27,3 +27,72 @@ jobs:
         run: npm run check:deploy
       - name: Unit tests
         run: npm test
+
+  # The only gate that exercises the product in a browser: scripts/globe-smoke.mjs
+  # against the built preview (vite preview, 127.0.0.1:8081). Everything it
+  # asserts — globe render, keyless search, live aircraft/satellite/vessel rows,
+  # desktop + mobile layout, console/page errors, failed API requests — is a
+  # hard failure unless the run reports it as an explicitly labelled upstream
+  # degradation (see the report.json `degraded` block).
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Free download from the Playwright CDN, no account; the `--with-deps`
+      # half installs the Chromium shared libraries on the Ubuntu runner.
+      - name: Install Chromium (Playwright)
+        run: npx playwright install --with-deps chromium
+      - name: Build
+        run: npm run build
+      - name: Start built preview (127.0.0.1:8081)
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          # setsid puts the npm -> with-app-env -> vite chain in its own process
+          # group so the stop step can take down the whole tree by pgid.
+          setsid npm run preview -- --host 127.0.0.1 --port 8081 --strictPort \
+            > artifacts/preview.log 2>&1 &
+          echo $! > artifacts/preview.pid
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            if [ "$code" = "200" ]; then
+              echo "preview answered 200 on http://127.0.0.1:8081 after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "preview did not answer 200 within 60s"
+          tail -n 60 artifacts/preview.log || true
+          exit 1
+      - name: Browser smoke (Playwright globe smoke)
+        run: npm run test:browser -- --url http://127.0.0.1:8081 --out artifacts/globe-smoke
+      # Report + screenshots go up on every outcome (green runs included, so the
+      # report can be compared across runs); a missing report is a warning, not a
+      # second failure on top of the smoke result.
+      - name: Upload globe-smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: globe-smoke-report
+          path: |
+            artifacts/globe-smoke
+            artifacts/preview.log
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Stop preview server
+        if: always()
+        run: |
+          if [ -f artifacts/preview.pid ]; then
+            pid=$(cat artifacts/preview.pid)
+            kill -- "-${pid}" 2>/dev/null || kill "${pid}" 2>/dev/null || true
+          fi
+          # Belt and braces: nothing from vite preview outlives the job.
+          pkill -f "vite preview" 2>/dev/null || true
