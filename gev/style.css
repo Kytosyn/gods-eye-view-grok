@@ -9748,3 +9748,84 @@ body.recording-mode .boot-debug-bar {
     font-size: 9px;
   }
 }
+
+/* ── Mobile polish pass ────────────────────────────────────────────────
+   Measured at 390x844 by scripts/globe-smoke.mjs (layout.touchTargets.mobile,
+   layout.hudWithinViewport.mobile, a11y.tinyText.mobile):
+   - every visible control is at least 24x24 CSS px (WCAG 2.2 AA 2.5.8);
+   - the intelligence HUD corner blocks stay inside the viewport instead of
+     being clipped at the right edge (the 420px summary ceiling was wider than
+     the phone);
+   - the dock voice readouts are >= 9px instead of 5.6-7.2px.
+   Everything here is scoped to narrow viewports, so desktop sizing is
+   unchanged. */
+@media (max-width: 720px) {
+  .panel-collapse-btn,
+  .pp-collapse-btn,
+  .data-toggle-btn,
+  #control-panel-toggle,
+  #command-dock #control-panel .dock-tray-toggle,
+  #command-dock #control-panel.collapsed .panel-header.dock-tray-toggle,
+  #command-dock #control-panel:not(.collapsed) .panel-header.dock-tray-toggle,
+  .dock-tray-toggle,
+  .dock-pin-btn,
+  .search-toggle-btn,
+  .scene-btn {
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  .data-toggle-btn {
+    min-width: 44px;
+  }
+
+  .gev-voice-tier-btn {
+    height: 24px;
+    min-width: 34px;
+    min-height: 24px;
+    padding: 0 0.32rem;
+    font-size: 9px;
+  }
+
+  #command-dock .gev-mic-label,
+  #command-dock #gev-voice-status,
+  #command-dock #gev-voice-detail,
+  .gev-voice-cost-value {
+    font-size: 9px;
+    line-height: 1.2;
+  }
+
+  /* The credit line links are 13px-tall inline rows: pad the hit area to
+     24px without changing the rendered line height. */
+  #cesium-credits a,
+  #cesium-credits .cesium-credit-expand-link {
+    display: inline-block;
+    padding-block: 6px;
+    margin-block: -6px;
+  }
+
+  /* The first-run "don't show this again" row is the target, not the box. */
+  .first-run-suppress {
+    min-height: 24px;
+  }
+
+  #intel-hud .hud-corner {
+    max-width: calc(100vw - 32px);
+  }
+
+  #intel-hud .hud-content {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  #intel-hud .hud-summary-wrap {
+    max-width: min(420px, calc(100vw - 72px));
+  }
+
+  #intel-hud .hud-classification,
+  #intel-hud .hud-system,
+  #intel-hud .hud-mode {
+    overflow-wrap: anywhere;
+  }
+}

@@ -280,3 +280,56 @@ export function registerDataCredits(viewer) {
     creditDisplay.addStaticCredit(new Cesium.Credit(html, false));
   }
 }
+
+/** The Cesium ion credit logo anchor Cesium renders into #cesium-credits. */
+const ION_LOGO_HREF = /^https?:\/\/(www\.)?cesium\.com(\/|$)/;
+
+/**
+ * Give the Cesium ion logo credit link an accessible name.
+ *
+ * Cesium builds the on-globe credit line from its Credit objects: the logo
+ * anchor wraps an <img> that carries only a `title`, so screen readers and
+ * `a11y.controlNames.*` see an unlabelled link. The Data attribution link and
+ * the "Powered by Esri" text credit already have names. Idempotent and
+ * null-safe so it can run from a MutationObserver on every credit re-render.
+ *
+ * @param {ParentNode|null} container — the #cesium-credits element
+ * @returns {number} anchors labelled by this call
+ */
+export function labelCreditLinks(container) {
+  if (!container || typeof container.querySelectorAll !== 'function') return 0;
+  let labelled = 0;
+  for (const anchor of container.querySelectorAll('a[href]')) {
+    if (!ION_LOGO_HREF.test(String(anchor.getAttribute?.('href') || ''))) continue;
+    const img = anchor.querySelector?.('img');
+    if (!img) continue;
+    if (!anchor.getAttribute('aria-label')) {
+      anchor.setAttribute('aria-label', img.getAttribute('title') || 'Cesium ion');
+      labelled++;
+    }
+    if (!img.hasAttribute('alt')) img.setAttribute('alt', '');
+  }
+  return labelled;
+}
+
+/**
+ * Keep the credit line accessible across Cesium's credit re-renders.
+ * Cesium rewrites #cesium-credits content whenever the displayed credits
+ * change, so label once now and again on any DOM mutation. Returns a
+ * disconnect function; a no-DOM environment is a no-op.
+ *
+ * @param {Element|null} container — the #cesium-credits element
+ * @returns {() => void}
+ */
+export function observeCreditAccessibility(container) {
+  if (!container) return () => {};
+  labelCreditLinks(container);
+  const view = container.ownerDocument?.defaultView;
+  const Observer = view?.MutationObserver || globalThis.MutationObserver;
+  if (typeof Observer !== 'function') return () => {};
+  const observer = new Observer(() => {
+    labelCreditLinks(container);
+  });
+  observer.observe(container, { childList: true, subtree: true });
+  return () => observer.disconnect();
+}
